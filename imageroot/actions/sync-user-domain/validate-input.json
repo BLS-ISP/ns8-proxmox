@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "sync-user-domain input",
-  "description": "Synchronize or remove an NS8 Samba AD / OpenLDAP user domain in Proxmox VE /access/domains",
+  "description": "Synchronize or remove an NS8 Samba AD / OpenLDAP user domain in Proxmox VE /access/domains with user/group sync and Administrator ACLs",
   "type": "object",
   "required": [
     "domain",
@@ -21,6 +21,18 @@
     "default_realm": {
       "type": "boolean",
       "title": "Set as default login realm in Proxmox VE"
+    },
+    "admin_users": {
+      "type": "string",
+      "title": "Admin Users (Administrator role)",
+      "description": "Comma-separated AD/LDAP usernames granted Proxmox Administrator role on /",
+      "default": ""
+    },
+    "admin_groups": {
+      "type": "string",
+      "title": "Admin Groups (Administrator role)",
+      "description": "Comma-separated AD/LDAP group names granted Proxmox Administrator role on /",
+      "default": "Domain Admins,admins,administrators"
     }
   },
   "additionalProperties": false

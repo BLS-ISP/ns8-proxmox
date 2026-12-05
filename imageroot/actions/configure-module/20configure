@@ -24,12 +24,17 @@ def main() -> None:
     lets_encrypt = bool(data.get("lets_encrypt", False))
     http2https = bool(data.get("http2https", True))
     emergency_port_enabled = bool(data.get("emergency_port_enabled", False))
+    root_password = str(data.get("root_password") or "")
 
     prev_emergency = os.environ.get("EMERGENCY_PORT_ENABLED", "False")
+    prev_root_pw_set = os.environ.get("ROOT_PASSWORD_SET", "False")
+    root_pw_configured = bool(root_password) or prev_root_pw_set.strip().lower() in ("1", "true", "yes", "on")
+
     kvm_device_args = "--device=/dev/kvm" if os.path.exists("/dev/kvm") else ""
     vhost_net_args = "--device=/dev/vhost-net" if os.path.exists("/dev/vhost-net") else ""
     emergency_port_args = "-p 8006:8006" if emergency_port_enabled else ""
 
+    # Security rule: NEVER persist cleartext root_password in state/environment!
     agent.set_env("FQDN", fqdn)
     agent.set_env("PVE_FQDN", fqdn)
     agent.set_env("TRAEFIK_HOST", fqdn)
@@ -40,6 +45,7 @@ def main() -> None:
     agent.set_env("PREV_EMERGENCY_PORT_ENABLED", prev_emergency)
     agent.set_env("EMERGENCY_PORT_ENABLED", "True" if emergency_port_enabled else "False")
     agent.set_env("EMERGENCY_PORT_ARGS", emergency_port_args)
+    agent.set_env("ROOT_PASSWORD_SET", "True" if root_pw_configured else "False")
     agent.set_env("KVM_DEVICE_ARGS", kvm_device_args)
     agent.set_env("VHOST_NET_ARGS", vhost_net_args)
     agent.dump_env()

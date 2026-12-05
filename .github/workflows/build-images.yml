@@ -101,7 +101,7 @@ jobs:
           chmod +x build-images.sh
           ./build-images.sh
 
-      - name: Live-boot Proxmox VE container smoke test (pmxcfs, pvesh, https:8006)
+      - name: Live-boot Proxmox VE container smoke test (pmxcfs, AD user/ACL, PAM login ticket, https:8006)
         env:
           PVE_IMAGE: ${{ steps.build.outputs.pve_image }}
         run: |
@@ -163,24 +163,49 @@ jobs:
             false
           fi
 
-          echo "==> [1/4] Verifying pmxcfs FUSE mount (/etc/pve & /etc/pve/.version)..."
+          echo "==> [1/5] Verifying pmxcfs FUSE mount (/etc/pve & /etc/pve/.version)..."
           sudo podman exec pve-ci-smoke mountpoint -q /etc/pve
           sudo podman exec pve-ci-smoke test -f /etc/pve/.version
           sudo podman exec pve-ci-smoke cat /etc/pve/.members
 
-          echo "==> [2/4] Verifying pvesh get /version..."
+          echo "==> [2/5] Verifying pvesh get /version..."
           sudo podman exec pve-ci-smoke pvesh get /version --output-format json
 
-          echo "==> [3/4] Verifying cfs-lock write via pvesh create /access/domains..."
+          echo "==> [3/5] Verifying PVE::Auth::AD realm + sync-defaults-options + user & Administrator ACL..."
           sudo podman exec pve-ci-smoke pvesh create /access/domains \
             --realm ad.bls-isp.test \
             --type ad \
             --server1 127.0.0.1 \
-            --domain ad.bls-isp.test
+            --domain ad.bls-isp.test \
+            --case-sensitive 0 \
+            --sync-defaults-options "scope=both,enable-new=1"
           sudo podman exec pve-ci-smoke pvesh get /access/domains/ad.bls-isp.test --output-format json
+          sudo podman exec pve-ci-smoke pveum user add genera@ad.bls-isp.test --comment "NS8 AD Admin Smoke Test"
+          sudo podman exec pve-ci-smoke pveum acl modify / -user genera@ad.bls-isp.test -role Administrator
+          USER_JSON="$(sudo podman exec pve-ci-smoke pvesh get /access/users/genera@ad.bls-isp.test --output-format json)"
+          echo "${USER_JSON}"
+          ACL_JSON="$(sudo podman exec pve-ci-smoke pvesh get /access/acl --output-format json)"
+          grep -qF "genera@ad.bls-isp.test" <<< "${ACL_JSON}"
+          sudo podman exec pve-ci-smoke pveum user delete genera@ad.bls-isp.test
           sudo podman exec pve-ci-smoke pvesh delete /access/domains/ad.bls-isp.test
 
-          echo "==> [4/4] Verifying HTTPS WebUI on https://127.0.0.1:8006/ and published port..."
+          echo "==> [4/5] Verifying root@pam chpasswd + interactive login ticket via pvesh and HTTPS API..."
+          SMOKE_ROOT_PW="CiSmoke-$(openssl rand -hex 10)"
+          printf 'root:%s\n' "${SMOKE_ROOT_PW}" | sudo podman exec -i pve-ci-smoke chpasswd
+          TICKET_CLI="$(sudo podman exec pve-ci-smoke pvesh create /access/ticket \
+            --username root@pam \
+            --password "${SMOKE_ROOT_PW}" \
+            --output-format json)"
+          grep -qF '"ticket"' <<< "${TICKET_CLI}"
+          grep -qF 'PVE:root@pam:' <<< "${TICKET_CLI}"
+          TICKET_HTTP="$(curl -skf -X POST https://127.0.0.1:18006/api2/json/access/ticket \
+            --data-urlencode 'username=root@pam' \
+            --data-urlencode "password=${SMOKE_ROOT_PW}")"
+          grep -qF 'PVE:root@pam:' <<< "${TICKET_HTTP}"
+          grep -qF '"CSRFPreventionToken"' <<< "${TICKET_HTTP}"
+          echo "==> Interactive root@pam ticket & CSRF token verified over HTTPS (:8006 -> :18006)!"
+
+          echo "==> [5/5] Verifying HTTPS WebUI on https://127.0.0.1:8006/ and published port..."
           HTML_IN="$(sudo podman exec pve-ci-smoke curl -skf https://127.0.0.1:8006/)"
           grep -qi "proxmox" <<< "${HTML_IN}"
           HTML_HOST="$(curl -skf https://127.0.0.1:18006/)"

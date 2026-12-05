@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pull updated Proxmox VE container image and refresh installed systemd unit during NS8 update-module."""
+"""Clean stale PROXMOX_VE_IMAGE override, pull updated image from agent.env, and restart service."""
 
 from __future__ import annotations
 
@@ -8,10 +8,31 @@ import pathlib
 import subprocess
 import sys
 
+import agent
+
+
+def _resolve_updated_image(state_dir: pathlib.Path) -> str:
+    for cand in (
+        state_dir / "agent.env",
+        pathlib.Path(f"/var/lib/nethserver/{os.environ.get('MODULE_ID', 'proxmox1')}/state/agent.env"),
+    ):
+        if cand.is_file():
+            env_map = agent.read_envfile(str(cand))
+            img = (env_map.get("PROXMOX_VE_IMAGE") or "").strip()
+            if img:
+                return img
+    return os.environ.get("PROXMOX_VE_IMAGE", "ghcr.io/bls-isp/proxmox-ve:latest").strip()
+
 
 def main() -> int:
     module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
-    image = os.environ.get("PROXMOX_VE_IMAGE", "ghcr.io/bls-isp/proxmox-ve:latest")
+    state_dir = pathlib.Path(os.environ.get("AGENT_STATE_DIR", ".")).resolve()
+
+    # Delete any stale pinned PROXMOX_VE_IMAGE= line from state/environment so state/agent.env wins
+    agent.unset_env("PROXMOX_VE_IMAGE")
+    agent.dump_env()
+
+    image = _resolve_updated_image(state_dir)
     cp = subprocess.run(["podman", "pull", image], stdout=sys.stderr, check=False)
     if cp.returncode != 0:
         return cp.returncode
@@ -26,8 +47,13 @@ def main() -> int:
             if os.path.lexists(alias_link):
                 os.unlink(alias_link)
             os.symlink("/etc/systemd/system/proxmox-ve.service", alias_link)
-            subprocess.run(["systemctl", "daemon-reload"], stdout=sys.stderr, check=False)
     except (OSError, NotImplementedError):
+        pass
+
+    try:
+        subprocess.run(["systemctl", "daemon-reload"], stdout=sys.stderr, check=False)
+        subprocess.run(["systemctl", "try-restart", "proxmox-ve.service"], stdout=sys.stderr, check=False)
+    except OSError:
         pass
 
     return 0

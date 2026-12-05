@@ -212,6 +212,24 @@ UPSTREAM_TASK_SCHEMAS: dict[str, dict[str, Any]] = {
             "domains": {"type": "array", "items": {"type": "string"}},
         },
     },
+    "add-rich-rules": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "required": ["rich_rules"],
+        "additionalProperties": False,
+        "properties": {
+            "rich_rules": {"type": "array", "items": {"type": "string"}},
+        },
+    },
+    "remove-rich-rules": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "required": ["rich_rules"],
+        "additionalProperties": False,
+        "properties": {
+            "rich_rules": {"type": "array", "items": {"type": "string"}},
+        },
+    },
 }
 
 
@@ -418,6 +436,19 @@ class NS8MockHarness:
         self.pve_storages: list[dict[str, Any]] = [
             {"storage": "local-qcow2", "type": "dir", "content": "images,iso,vztmpl,backup", "path": "/var/lib/vz"}
         ]
+        self.pve_users: list[dict[str, Any]] = [
+            {"userid": "root@pam", "enable": 1},
+            {"userid": "ns8-agent@pam", "enable": 1},
+        ]
+        self.pve_groups: list[dict[str, Any]] = []
+        self.pve_acls: list[dict[str, Any]] = [
+            {"path": "/", "ugid": "ns8-agent@pam", "type": "user", "roleid": "Administrator", "propagate": 1}
+        ]
+        self.pve_realm_syncs: list[dict[str, Any]] = []
+        self.simulated_ldap_synced_groups: list[str] = ["admins"]
+        self.simulated_ldap_synced_users: list[str] = []
+        self.chpasswd_inputs: list[str] = []
+        self.rich_rules: list[str] = []
         self.pvesh_calls: list[tuple[str, str, list[str]]] = []
         self.pvesh_custom: dict[tuple[str, str], Any] = {}
         self.pvecm_calls: list[list[str]] = []
@@ -977,7 +1008,16 @@ class NS8MockHarness:
             return tasks_run(f"node/{os.environ['NODE_ID']}", "remove-rich-rules", data={"rich_rules": rich_rules})["exit_code"] == 0
 
         def list_rich_rules(raise_on_error: bool = False) -> list[str]:
-            return []
+            res = tasks_run(
+                f"node/{os.environ['NODE_ID']}",
+                "list-rich-rules",
+                extra={"isNotificationHidden": True},
+            )
+            if res["exit_code"] != 0:
+                if raise_on_error:
+                    raise RuntimeError(res.get("error", "list-rich-rules failed"))
+                return []
+            return list((res.get("output") or {}).get("rich_rules", []))
 
         def allocate_ports(ports_number: int, protocol: str, module_id: str = "", keep_existing: bool = False) -> Any:
             return (20001, 20001 + ports_number - 1)
@@ -1047,6 +1087,20 @@ class NS8MockHarness:
             if action in ("add-public-service", "remove-public-service"):
                 harness.firewall_calls.append([action, json.dumps(data or {})])
                 return {"output": "", "error": "", "exit_code": 0}
+            if action == "add-rich-rules" and isinstance(data, dict):
+                for rule in data.get("rich_rules", []):
+                    if rule not in harness.rich_rules:
+                        harness.rich_rules.append(rule)
+                harness.firewall_calls.append(["add-rich-rules", json.dumps(data)])
+                return {"output": "", "error": "", "exit_code": 0}
+            if action == "remove-rich-rules" and isinstance(data, dict):
+                for rule in data.get("rich_rules", []):
+                    if rule in harness.rich_rules:
+                        harness.rich_rules.remove(rule)
+                harness.firewall_calls.append(["remove-rich-rules", json.dumps(data)])
+                return {"output": "", "error": "", "exit_code": 0}
+            if action == "list-rich-rules":
+                return {"output": {"rich_rules": list(harness.rich_rules)}, "error": "", "exit_code": 0}
             if action == "bind-user-domains" and isinstance(data, dict):
                 harness.bound_user_domains = list(data.get("domains", []))
                 mod_id = os.environ.get("MODULE_ID", "proxmox1")
@@ -1223,7 +1277,14 @@ class NS8MockHarness:
             return shlex.split(args, posix=True)
         return [str(a) for a in args]
 
-    def _dispatch_command(self, raw_args: Any, check: bool = False, text_mode: bool = True, **kwargs: Any) -> subprocess.CompletedProcess:
+    def _dispatch_command(
+        self,
+        raw_args: Any,
+        check: bool = False,
+        text_mode: bool = True,
+        input_data: Any = None,
+        **kwargs: Any,
+    ) -> subprocess.CompletedProcess:
         tokens = self._normalize_cmd(raw_args)
         if not tokens:
             return self._mk_proc(tokens, 0, "", "", text_mode, check)
@@ -1237,19 +1298,29 @@ class NS8MockHarness:
         prog = PurePosixPath(cmd[0].replace("\\", "/")).name
 
         if prog in ("sh", "bash") and len(cmd) >= 3 and cmd[1] == "-c":
-            return self._dispatch_command(cmd[2], check=check, text_mode=text_mode, **kwargs)
+            if "chpasswd" in cmd[2]:
+                self._record_chpasswd(cmd[2], input_data)
+                self.subprocess_calls.append(cmd)
+                self.events.append(("subprocess", list(cmd)))
+                return self._mk_proc(cmd, 0, "", "", text_mode, check)
+            return self._dispatch_command(cmd[2], check=check, text_mode=text_mode, input_data=input_data, **kwargs)
 
         self.subprocess_calls.append(cmd)
         self.events.append(("subprocess", list(cmd)))
+
+        if input_data is not None and any("chpasswd" in tok for tok in cmd):
+            self._record_chpasswd(" ".join(cmd), input_data)
 
         if prog in self.custom_cmd_handlers:
             cp = self.custom_cmd_handlers[prog](cmd)
             return self._finalize_proc(cp, text_mode, check)
 
         handler_map: dict[str, Callable[[list[str]], tuple[int, str, str]]] = {
-            "podman": self._handle_podman,
+            "podman": lambda c: self._handle_podman(c, input_data=input_data),
             "pvesh": self._handle_pvesh,
+            "pveum": self._handle_pveum,
             "pvecm": self._handle_pvecm,
+            "chpasswd": lambda c: (self._record_chpasswd(" ".join(c), input_data) or (0, "", "")),
             "nmcli": self._handle_nmcli,
             "ip": self._handle_ip,
             "mokutil": self._handle_mokutil,
@@ -1302,7 +1373,27 @@ class NS8MockHarness:
 
     # --- Specific CLI command handlers ---
 
-    def _handle_podman(self, cmd: list[str]) -> tuple[int, str, str]:
+    def _record_chpasswd(self, cmd_text: str, input_data: Any) -> None:
+        if isinstance(input_data, (bytes, bytearray)):
+            decoded = input_data.decode("utf-8", errors="replace")
+        elif input_data is not None:
+            decoded = str(input_data)
+        else:
+            decoded = cmd_text
+        if decoded not in self.chpasswd_inputs:
+            self.chpasswd_inputs.append(decoded)
+
+    def _populate_synced_realm_entities(self, realm: str) -> None:
+        for grp in self.simulated_ldap_synced_groups:
+            gid = f"{grp}-{realm}"
+            if not any(g.get("groupid") == gid for g in self.pve_groups):
+                self.pve_groups.append({"groupid": gid, "comment": f"Synced from {realm}"})
+        for usr in self.simulated_ldap_synced_users:
+            uid = usr if "@" in usr else f"{usr}@{realm}"
+            if not any(u.get("userid") == uid for u in self.pve_users):
+                self.pve_users.append({"userid": uid, "enable": 1})
+
+    def _handle_podman(self, cmd: list[str], input_data: Any = None) -> tuple[int, str, str]:
         if len(cmd) < 2:
             return 0, "", ""
         sub = cmd[1]
@@ -1319,10 +1410,18 @@ class NS8MockHarness:
                     return 125, "", "Error: container is not running\n"
                 inner_prog = PurePosixPath(inner[0].replace("\\", "/")).name
                 if inner_prog in ("sh", "bash") and len(inner) >= 3 and inner[1] == "-c":
+                    if "chpasswd" in inner[2]:
+                        self._record_chpasswd(inner[2], input_data)
+                        return 0, "", ""
                     inner = shlex.split(inner[2], posix=True)
                     inner_prog = PurePosixPath(inner[0].replace("\\", "/")).name if inner else ""
+                if inner_prog == "chpasswd":
+                    self._record_chpasswd(" ".join(inner), input_data)
+                    return 0, "", ""
                 if inner_prog == "pvesh":
                     return self._handle_pvesh(inner)
+                if inner_prog == "pveum":
+                    return self._handle_pveum(inner, input_data=input_data)
                 if inner_prog == "pvecm":
                     return self._handle_pvecm(inner)
                 if inner_prog == "pvesm":
@@ -1414,7 +1513,13 @@ class NS8MockHarness:
                 return 0, json.dumps({"status": "ok"}), ""
 
         if path == "/access/domains" or path.startswith("/access/domains/"):
-            realm_in_path = path.split("/access/domains/", 1)[1] if path.startswith("/access/domains/") else None
+            subpath = path.split("/access/domains/", 1)[1] if path.startswith("/access/domains/") else None
+            if subpath and subpath.endswith("/sync"):
+                realm_to_sync = subpath[: -len("/sync")]
+                self.pve_realm_syncs.append({"realm": realm_to_sync, **opts})
+                self._populate_synced_realm_entities(realm_to_sync)
+                return 0, json.dumps("UPID:pve-node1:00001000:00000000:65000000:ldapsync:" + realm_to_sync + ":root@pam:"), ""
+            realm_in_path = subpath
             if verb == "get":
                 if realm_in_path:
                     for dom in self.pve_domains:
@@ -1431,6 +1536,66 @@ class NS8MockHarness:
             if verb == "delete" and realm_in_path:
                 self.pve_domains = [d for d in self.pve_domains if d.get("realm") != realm_in_path]
                 return 0, json.dumps({"deleted": realm_in_path}), ""
+
+        if path == "/access/users" or path.startswith("/access/users/"):
+            uid_in_path = path.split("/access/users/", 1)[1] if path.startswith("/access/users/") else None
+            if verb == "get":
+                if uid_in_path:
+                    for u in self.pve_users:
+                        if u.get("userid") == uid_in_path:
+                            return 0, json.dumps(u), ""
+                    return 2, "", f"user '{uid_in_path}' does not exist\n"
+                return 0, json.dumps(self.pve_users), ""
+            if verb in ("create", "set"):
+                uid = uid_in_path or opts.get("userid", "")
+                entry = {"userid": uid, "enable": int(opts.get("enable", 1)), **opts}
+                self.pve_users = [u for u in self.pve_users if u.get("userid") != uid]
+                self.pve_users.append(entry)
+                return 0, json.dumps(entry), ""
+            if verb == "delete" and uid_in_path:
+                self.pve_users = [u for u in self.pve_users if u.get("userid") != uid_in_path]
+                return 0, json.dumps({}), ""
+
+        if path == "/access/groups" or path.startswith("/access/groups/"):
+            gid_in_path = path.split("/access/groups/", 1)[1] if path.startswith("/access/groups/") else None
+            if verb == "get":
+                if gid_in_path:
+                    for g in self.pve_groups:
+                        if g.get("groupid") == gid_in_path:
+                            return 0, json.dumps(g), ""
+                    return 2, "", f"group '{gid_in_path}' does not exist\n"
+                return 0, json.dumps(self.pve_groups), ""
+            if verb in ("create", "set"):
+                gid = gid_in_path or opts.get("groupid", "")
+                entry = {"groupid": gid, **opts}
+                self.pve_groups = [g for g in self.pve_groups if g.get("groupid") != gid]
+                self.pve_groups.append(entry)
+                return 0, json.dumps(entry), ""
+
+        if path == "/access/acl":
+            if verb == "get":
+                return 0, json.dumps(self.pve_acls), ""
+            if verb in ("set", "create", "put"):
+                acl_path = opts.get("path", "/")
+                roles = [r.strip() for r in opts.get("roles", "Administrator").split(",") if r.strip()]
+                users = [u.strip() for u in opts.get("users", "").split(",") if u.strip()]
+                groups = [g.strip() for g in opts.get("groups", "").split(",") if g.strip()]
+                is_del = str(opts.get("delete", "0")).lower() in ("1", "true")
+                for r in roles:
+                    for u in users:
+                        self.pve_acls = [
+                            a for a in self.pve_acls if not (a.get("path") == acl_path and a.get("ugid") == u and a.get("roleid") == r)
+                        ]
+                        if not is_del:
+                            self.pve_acls.append({"path": acl_path, "ugid": u, "type": "user", "roleid": r, "propagate": 1})
+                    for g in groups:
+                        ugid = g.lstrip("@")
+                        self.pve_acls = [
+                            a for a in self.pve_acls if not (a.get("path") == acl_path and a.get("ugid") == ugid and a.get("roleid") == r)
+                        ]
+                        if not is_del:
+                            self.pve_acls.append({"path": acl_path, "ugid": ugid, "type": "group", "roleid": r, "propagate": 1})
+                return 0, json.dumps({}), ""
 
         if path == "/storage" or path.startswith("/storage/"):
             st_name = path.split("/storage/", 1)[1] if path.startswith("/storage/") else opts.get("storage", "")
@@ -1455,6 +1620,77 @@ class NS8MockHarness:
             return 0, json.dumps([{"node": os.environ.get("PVE_HOSTNAME", "pve-node1"), "status": "online"}]), ""
 
         return 0, json.dumps({}), ""
+
+    def _handle_pveum(self, cmd: list[str], input_data: Any = None) -> tuple[int, str, str]:
+        if len(cmd) < 2:
+            return 0, "", ""
+        sub = cmd[1]
+        sub2 = cmd[2] if len(cmd) > 2 else ""
+        if sub == "user":
+            if sub2 in ("add", "modify") and len(cmd) > 3:
+                uid = cmd[3]
+                self.pve_users = [u for u in self.pve_users if u.get("userid") != uid]
+                self.pve_users.append({"userid": uid, "enable": 1})
+                return 0, "", ""
+            if sub2 == "delete" and len(cmd) > 3:
+                self.pve_users = [u for u in self.pve_users if u.get("userid") != cmd[3]]
+                return 0, "", ""
+            if sub2 == "list":
+                return 0, json.dumps(self.pve_users), ""
+        if sub == "group":
+            if sub2 in ("add", "modify") and len(cmd) > 3:
+                gid = cmd[3]
+                self.pve_groups = [g for g in self.pve_groups if g.get("groupid") != gid]
+                self.pve_groups.append({"groupid": gid})
+                return 0, "", ""
+            if sub2 == "list":
+                return 0, json.dumps(self.pve_groups), ""
+        if sub == "acl":
+            if sub2 in ("modify", "delete") and len(cmd) > 3:
+                acl_path = cmd[3]
+                users: list[str] = []
+                groups: list[str] = []
+                roles: list[str] = ["Administrator"]
+                is_del = sub2 == "delete" or "-delete" in cmd or "--delete" in cmd
+                idx = 4
+                while idx < len(cmd):
+                    tok = cmd[idx]
+                    if tok in ("-user", "--user", "-users", "--users") and idx + 1 < len(cmd):
+                        users.extend(x.strip() for x in cmd[idx + 1].split(",") if x.strip())
+                        idx += 2
+                    elif tok in ("-group", "--group", "-groups", "--groups") and idx + 1 < len(cmd):
+                        groups.extend(x.strip().lstrip("@") for x in cmd[idx + 1].split(",") if x.strip())
+                        idx += 2
+                    elif tok in ("-role", "--role", "-roles", "--roles") and idx + 1 < len(cmd):
+                        roles = [x.strip() for x in cmd[idx + 1].split(",") if x.strip()]
+                        idx += 2
+                    else:
+                        idx += 1
+                for r in roles:
+                    for u in users:
+                        self.pve_acls = [
+                            a for a in self.pve_acls if not (a.get("path") == acl_path and a.get("ugid") == u and a.get("roleid") == r)
+                        ]
+                        if not is_del:
+                            self.pve_acls.append({"path": acl_path, "ugid": u, "type": "user", "roleid": r, "propagate": 1})
+                    for g in groups:
+                        self.pve_acls = [
+                            a for a in self.pve_acls if not (a.get("path") == acl_path and a.get("ugid") == g and a.get("roleid") == r)
+                        ]
+                        if not is_del:
+                            self.pve_acls.append({"path": acl_path, "ugid": g, "type": "group", "roleid": r, "propagate": 1})
+                return 0, "", ""
+            if sub2 == "list":
+                return 0, json.dumps(self.pve_acls), ""
+        if sub == "realm" and sub2 == "sync" and len(cmd) > 3:
+            realm_to_sync = cmd[3]
+            self.pve_realm_syncs.append({"realm": realm_to_sync})
+            self._populate_synced_realm_entities(realm_to_sync)
+            return 0, "", ""
+        if sub == "passwd" and len(cmd) > 2:
+            self._record_chpasswd(" ".join(cmd), input_data)
+            return 0, "", ""
+        return 0, "", ""
 
     def _handle_pvecm(self, cmd: list[str]) -> tuple[int, str, str]:
         self.pvecm_calls.append(list(cmd))
@@ -1782,6 +2018,21 @@ class NS8MockHarness:
 
     def _handle_firewall_cmd(self, cmd: list[str]) -> tuple[int, str, str]:
         self.firewall_calls.append(list(cmd))
+        for idx, tok in enumerate(cmd):
+            if tok.startswith("--add-rich-rule="):
+                rule = tok.split("=", 1)[1]
+                if rule not in self.rich_rules:
+                    self.rich_rules.append(rule)
+            elif tok == "--add-rich-rule" and idx + 1 < len(cmd):
+                if cmd[idx + 1] not in self.rich_rules:
+                    self.rich_rules.append(cmd[idx + 1])
+            elif tok.startswith("--remove-rich-rule="):
+                rule = tok.split("=", 1)[1]
+                if rule in self.rich_rules:
+                    self.rich_rules.remove(rule)
+            elif tok == "--remove-rich-rule" and idx + 1 < len(cmd):
+                if cmd[idx + 1] in self.rich_rules:
+                    self.rich_rules.remove(cmd[idx + 1])
         return 0, "success\n", ""
 
     def _handle_pkg_mgr(self, cmd: list[str]) -> tuple[int, str, str]:
@@ -1823,8 +2074,9 @@ class NS8MockHarness:
 
         def fake_run(args: Any, *popenargs: Any, **kwargs: Any) -> subprocess.CompletedProcess:
             check = bool(kwargs.pop("check", False))
+            input_data = kwargs.pop("input", None)
             text_mode = bool(kwargs.get("text") or kwargs.get("universal_newlines") or kwargs.get("encoding"))
-            return harness._dispatch_command(args, check=check, text_mode=text_mode, **kwargs)
+            return harness._dispatch_command(args, check=check, text_mode=text_mode, input_data=input_data, **kwargs)
 
         def fake_check_output(args: Any, *popenargs: Any, **kwargs: Any) -> Any:
             text_mode = bool(kwargs.get("text") or kwargs.get("universal_newlines") or kwargs.get("encoding"))
@@ -1852,6 +2104,8 @@ class NS8MockHarness:
                 self.pid = 42424
 
             def communicate(self, input: Any = None, timeout: float | None = None) -> tuple[Any, Any]:
+                if input is not None and any("chpasswd" in str(a) for a in self.args):
+                    harness._record_chpasswd(" ".join(str(a) for a in self.args), input)
                 return self._stdout, self._stderr
 
             def wait(self, timeout: float | None = None) -> int:

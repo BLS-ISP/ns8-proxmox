@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stop Proxmox VE service, clean up Traefik route and firewall port 8006, and remove runtime links."""
+"""Stop Proxmox VE service, clean up Traefik route and firewall rules, and remove runtime links."""
 
 from __future__ import annotations
 
@@ -35,13 +35,36 @@ def main() -> None:
         data={"instance": module_id},
     )
 
-    # 3. Remove emergency firewall service if present
+    # 3. Remove emergency firewall service and any ldapproxy rich rule
     node_agent_id = agent.resolve_agent_id("node") or f"node/{node_id}"
     agent.tasks.run(
         agent_id=node_agent_id,
         action="remove-public-service",
         data={"service": f"{module_id}-pve-emergency"},
     )
+
+    prev_rich_rule = (os.environ.get("LDAPPROXY_RICH_RULE") or "").strip()
+    if prev_rich_rule:
+        try:
+            agent.remove_rich_rules([prev_rich_rule])
+        except Exception:
+            pass
+        for zone_args in ([], ["--zone=podman"]):
+            try:
+                subprocess.run(
+                    ["firewall-cmd", *zone_args, f"--remove-rich-rule={prev_rich_rule}"],
+                    stdout=sys.stderr,
+                    stderr=sys.stderr,
+                    check=False,
+                )
+                subprocess.run(
+                    ["firewall-cmd", "--permanent", *zone_args, f"--remove-rich-rule={prev_rich_rule}"],
+                    stdout=sys.stderr,
+                    stderr=sys.stderr,
+                    check=False,
+                )
+            except OSError:
+                pass
 
     agent.bind_user_domains([])
 

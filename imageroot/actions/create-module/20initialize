@@ -10,6 +10,8 @@ import sys
 
 import agent
 
+DEFAULT_ADMIN_GROUPS = "Domain Admins,admins,administrators"
+
 
 def _parse_node_id(raw: str | None) -> int:
     try:
@@ -26,15 +28,14 @@ def main() -> None:
     pve_node_ip = f"10.254.239.{node_id}"
     pve_hostname = f"pve-node{node_id}"
     vm_storage_path = os.environ.get("VM_STORAGE_PATH") or f"/var/lib/nethserver/{module_id}/vz"
-    proxmox_ve_image = os.environ.get("PROXMOX_VE_IMAGE", "ghcr.io/bls-isp/proxmox-ve:latest")
 
     kvm_device_args = "--device=/dev/kvm" if os.path.exists("/dev/kvm") else ""
     vhost_net_args = "--device=/dev/vhost-net" if os.path.exists("/dev/vhost-net") else ""
 
+    # Note: Do NOT pin PROXMOX_VE_IMAGE in state/environment so state/agent.env always controls image upgrades
     agent.set_env("PVE_NODE_IP", pve_node_ip)
     agent.set_env("PVE_HOSTNAME", pve_hostname)
     agent.set_env("VM_STORAGE_PATH", vm_storage_path)
-    agent.set_env("PROXMOX_VE_IMAGE", proxmox_ve_image)
     agent.set_env("EMERGENCY_PORT_ENABLED", "False")
     agent.set_env("EMERGENCY_PORT_ARGS", "")
     agent.set_env("KVM_DEVICE_ARGS", kvm_device_args)
@@ -47,8 +48,12 @@ def main() -> None:
     agent.set_env("TRAEFIK_LETS_ENCRYPT", "False")
     agent.set_env("HTTP2HTTPS", "True")
     agent.set_env("TRAEFIK_HTTP2HTTPS", "True")
+    agent.set_env("ROOT_PASSWORD_SET", "False")
     agent.set_env("USER_DOMAIN", "")
     agent.set_env("AD_SYNC_ENABLED", "False")
+    agent.set_env("ADMIN_USERS", "")
+    agent.set_env("ADMIN_GROUPS", DEFAULT_ADMIN_GROUPS)
+    agent.set_env("LDAPPROXY_RICH_RULE", "")
     agent.dump_env()
 
     try:

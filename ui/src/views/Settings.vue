@@ -97,6 +97,36 @@
               class="mg-bottom-md"
             />
 
+            <div class="root-password-block mg-top-md mg-bottom-md">
+              <div class="root-password-header mg-bottom-sm">
+                <span class="root-password-title">
+                  {{ $t("settings.root_password_section_label") }}
+                </span>
+                <cv-tag
+                  v-if="isRootPasswordConfigured"
+                  kind="green"
+                  :label="$t('settings.root_password_configured_badge')"
+                />
+                <cv-tag
+                  v-else
+                  kind="gray"
+                  :label="$t('settings.root_password_not_set_badge')"
+                />
+              </div>
+
+              <NsTextInput
+                v-model="rootPassword"
+                type="password"
+                :label="$t('settings.root_password_label')"
+                :placeholder="$t('settings.root_password_placeholder')"
+                :helper-text="$t('settings.root_password_helper')"
+                :invalid-message="error.root_password"
+                :disabled="loading.configureModule"
+                autocomplete="new-password"
+                ref="root_password"
+              />
+            </div>
+
             <NsInlineNotification
               v-if="error.configureModule"
               kind="error"
@@ -186,6 +216,28 @@
               <template slot="text-right">{{ $t("common.enabled") }}</template>
             </NsToggle>
 
+            <template v-if="isAdSyncEnabled">
+              <NsTextInput
+                v-model.trim="adminUsers"
+                :label="$t('settings.admin_users_label')"
+                :placeholder="$t('settings.admin_users_placeholder')"
+                :helper-text="$t('settings.admin_users_helper')"
+                :invalid-message="error.admin_users"
+                :disabled="loading.syncUserDomain"
+                ref="admin_users"
+              />
+
+              <NsTextInput
+                v-model.trim="adminGroups"
+                :label="$t('settings.admin_groups_label')"
+                :placeholder="$t('settings.admin_groups_placeholder')"
+                :helper-text="$t('settings.admin_groups_helper')"
+                :invalid-message="error.admin_groups"
+                :disabled="loading.syncUserDomain"
+                ref="admin_groups"
+              />
+            </template>
+
             <NsInlineNotification
               v-if="error.syncUserDomain"
               kind="error"
@@ -257,9 +309,13 @@ export default {
       isLetsEncryptEnabled: false,
       isHttpToHttpsEnabled: true,
       isEmergencyPortEnabled: false,
+      rootPassword: "",
+      isRootPasswordConfigured: false,
       isAdSyncEnabled: false,
       selectedDomain: "",
       isDefaultRealm: false,
+      adminUsers: "",
+      adminGroups: "Domain Admins,admins,administrators",
       userDomainOptions: [],
       saveSuccessMessage: "",
       loading: {
@@ -270,7 +326,10 @@ export default {
       },
       error: {
         fqdn: "",
+        root_password: "",
         domain: "",
+        admin_users: "",
+        admin_groups: "",
         configureModule: "",
         syncUserDomain: "",
       },
@@ -345,9 +404,16 @@ export default {
       this.isHttpToHttpsEnabled =
         typeof cfg.http2https === "boolean" ? cfg.http2https : true;
       this.isEmergencyPortEnabled = Boolean(cfg.emergency_port_enabled);
+      this.isRootPasswordConfigured = Boolean(cfg.root_password_configured);
       this.isAdSyncEnabled = Boolean(cfg.ad_sync_enabled);
       if (cfg.user_domain) {
         this.selectedDomain = cfg.user_domain;
+      }
+      if (typeof cfg.admin_users === "string") {
+        this.adminUsers = cfg.admin_users;
+      }
+      if (typeof cfg.admin_groups === "string" && cfg.admin_groups.trim() !== "") {
+        this.adminGroups = cfg.admin_groups;
       }
       this.loading.getConfiguration = false;
     },
@@ -436,6 +502,7 @@ export default {
       );
 
       const fqdnValue = this.fqdn;
+      const rootPasswordValue = this.rootPassword || "";
       const res = await to(
         this.createModuleTaskForApp(this.instanceName, {
           action: "configure-module",
@@ -444,6 +511,7 @@ export default {
             lets_encrypt: this.isLetsEncryptEnabled,
             http2https: this.isHttpToHttpsEnabled,
             emergency_port_enabled: this.isEmergencyPortEnabled,
+            root_password: rootPasswordValue,
           },
           extra: {
             title: this.$t("settings.instance_configuration", {
@@ -467,6 +535,7 @@ export default {
     },
     configureModuleCompleted() {
       this.loading.configureModule = false;
+      this.rootPassword = "";
       this.saveSuccessMessage = this.$t("settings.settings_saved_message");
       this.getConfiguration();
     },
@@ -494,6 +563,8 @@ export default {
             this.focusElement("fqdn");
             focusAlreadySet = true;
           }
+        } else if (param === "root_password") {
+          this.error.root_password = i18nError;
         } else {
           this.error.configureModule = i18nError;
         }
@@ -525,6 +596,9 @@ export default {
       );
 
       const domainValue = this.selectedDomain;
+      const adminUsersValue = this.adminUsers || "";
+      const adminGroupsValue =
+        this.adminGroups || "Domain Admins,admins,administrators";
       const res = await to(
         this.createModuleTaskForApp(this.instanceName, {
           action: "sync-user-domain",
@@ -532,6 +606,8 @@ export default {
             domain: domainValue,
             enable: this.isAdSyncEnabled,
             default_realm: this.isDefaultRealm,
+            admin_users: adminUsersValue,
+            admin_groups: adminGroupsValue,
           },
           extra: {
             title: this.$t("action.sync-user-domain"),
@@ -578,6 +654,10 @@ export default {
         );
         if (param === "domain") {
           this.error.domain = msg;
+        } else if (param === "admin_users") {
+          this.error.admin_users = msg;
+        } else if (param === "admin_groups") {
+          this.error.admin_groups = msg;
         }
         this.error.syncUserDomain = msg;
       }
@@ -585,3 +665,16 @@ export default {
   },
 };
 </script>
+
+<style scoped lang="scss">
+.root-password-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.root-password-title {
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+</style>

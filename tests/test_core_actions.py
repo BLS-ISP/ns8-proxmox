@@ -16,8 +16,11 @@ Covers:
 from __future__ import annotations
 
 import json
+import pathlib
 
 import pytest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def _is_truthy_env(val: str | None) -> bool:
@@ -406,3 +409,154 @@ def test_clone_and_destroy_module_strict_ns8_core_compliance(ns8_harness) -> Non
     assert destroy_res.exit_code == 0, f"destroy-module failed: {destroy_res.stderr}"
     assert "proxmox3" not in ns8_harness.traefik_routes
     assert ns8_harness.bound_user_domains == []
+
+
+def test_sync_user_domain_provisions_admin_users_groups_acls_and_ldapproxy_firewall(ns8_harness) -> None:
+    """v1.0.3: sync-user-domain must open podman0->ldapproxy firewall, sync realm, and grant Administrator ACLs."""
+    ns8_harness.seed_env(
+        MODULE_ID="proxmox1",
+        NODE_ID="1",
+        TCP_PORT="20001",
+        PVE_NODE_IP="10.254.239.1",
+        PVE_HOSTNAME="pve-node1",
+    )
+    ns8_harness.simulated_ldap_synced_groups = ["admins"]
+
+    res_on = ns8_harness.run_action(
+        "sync-user-domain",
+        input_data={
+            "domain": "ad.example.org",
+            "enable": True,
+            "default_realm": True,
+            "admin_users": "genera, administrator",
+            "admin_groups": "Domain Admins,admins",
+        },
+    )
+    assert res_on.exit_code == 0, f"sync-user-domain (with admin_users/groups) failed: {res_on.stderr}"
+    ns8_harness.assert_env_dumped()
+    realm = res_on.json_output["realm"]
+
+    # 1. Host firewall rich rule must allow rootful Podman (10.88.0.0/16) -> host ldapproxy port (20100/tcp)
+    fw_evidence = " ".join(ns8_harness.rich_rules + [" ".join(c) for c in ns8_harness.firewall_calls])
+    assert "10.88.0.0/16" in fw_evidence and "20100" in fw_evidence, (
+        f"Expected firewall rule permitting 10.88.0.0/16 -> tcp/20100 ldapproxy, got rich_rules={ns8_harness.rich_rules}, "
+        f"firewall_calls={ns8_harness.firewall_calls}"
+    )
+
+    # 2. Proxmox realm user/group sync must execute so /etc/pve/user.cfg is populated
+    assert any(s.get("realm") == realm for s in ns8_harness.pve_realm_syncs), (
+        f"Expected /access/domains/{realm}/sync (or pveum realm sync) execution, got {ns8_harness.pve_realm_syncs}"
+    )
+
+    # 3. Explicit admin_users must exist in /etc/pve/user.cfg and hold Administrator ACL on '/'
+    user_ids = {u.get("userid") for u in ns8_harness.pve_users}
+    for uname in ("genera", "administrator"):
+        expected_uid = f"{uname}@{realm}"
+        assert expected_uid in user_ids, f"Expected {expected_uid!r} in Proxmox /access/users, got {user_ids}"
+        assert any(
+            a.get("path") == "/" and a.get("ugid") == expected_uid and a.get("roleid") == "Administrator"
+            for a in ns8_harness.pve_acls
+        ), f"Expected Administrator ACL on '/' for {expected_uid!r}, got {ns8_harness.pve_acls}"
+
+    # 4. Synced admin_groups matching 'admins' (valid PVE [A-Za-z0-9._-]+ group name) must hold Administrator ACL on '/'
+    assert any(
+        a.get("path") == "/"
+        and a.get("type") == "group"
+        and "admins" in str(a.get("ugid", "")).lower()
+        and a.get("roleid") == "Administrator"
+        for a in ns8_harness.pve_acls
+    ), f"Expected Administrator group ACL on '/' for synced admins group, got {ns8_harness.pve_acls}"
+
+    # 5. get-configuration must expose persisted admin_users and admin_groups
+    cfg = ns8_harness.run_action("get-configuration").json_output
+    assert "genera" in cfg.get("admin_users", "")
+    assert "Domain Admins" in cfg.get("admin_groups", "")
+
+    # 6. Disabling realm sync removes the podman0 -> ldapproxy firewall rich rule
+    res_off = ns8_harness.run_action(
+        "sync-user-domain",
+        input_data={"domain": "ad.example.org", "enable": False, "default_realm": False},
+    )
+    assert res_off.exit_code == 0, f"sync-user-domain disable failed: {res_off.stderr}"
+    assert not any("20100" in r for r in ns8_harness.rich_rules), (
+        f"Expected ldapproxy port 20100 rich rule removed on disable, remaining: {ns8_harness.rich_rules}"
+    )
+
+
+def test_configure_module_sets_root_pam_password_without_cleartext_env(ns8_harness) -> None:
+    """v1.0.3: configure-module must apply optional root_password via chpasswd without storing cleartext in env."""
+    ns8_harness.seed_env(
+        MODULE_ID="proxmox1",
+        NODE_ID="1",
+        TCP_PORT="20001",
+        PVE_NODE_IP="10.254.239.1",
+        PVE_HOSTNAME="pve-node1",
+    )
+    secret_pw = "S3cretRoot!Pass2026"
+
+    res = ns8_harness.run_action(
+        "configure-module",
+        input_data={
+            "fqdn": "pve.example.org",
+            "lets_encrypt": False,
+            "http2https": True,
+            "emergency_port_enabled": False,
+            "root_password": secret_pw,
+        },
+    )
+    assert res.exit_code == 0, f"configure-module with root_password failed: {res.stderr}"
+    ns8_harness.assert_env_dumped()
+
+    # Password must have been piped to chpasswd inside proxmox1-pve
+    assert any(secret_pw in entry and "root" in entry for entry in ns8_harness.chpasswd_inputs), (
+        f"Expected chpasswd inside proxmox1-pve to set root password, got chpasswd_inputs={ns8_harness.chpasswd_inputs}"
+    )
+
+    # Cleartext password MUST NEVER appear in state/environment or disk_env!
+    env_file_text = ns8_harness.env_file.read_text(encoding="utf-8")
+    assert secret_pw not in env_file_text, "SECURITY VIOLATION: cleartext root_password written to state/environment!"
+    assert all(secret_pw not in str(v) for v in ns8_harness.disk_env.values()), (
+        "SECURITY VIOLATION: cleartext root_password stored in agent environment!"
+    )
+
+    cfg = ns8_harness.run_action("get-configuration").json_output
+    assert cfg.get("root_password_configured") is True
+
+
+def test_update_module_20pull_images_cleans_stale_image_and_restarts_service(ns8_harness) -> None:
+    """v1.0.3: update-module.d/20pull_images must purge stale PROXMOX_VE_IMAGE from state/environment & restart."""
+    ns8_harness.seed_env(
+        MODULE_ID="proxmox1",
+        NODE_ID="1",
+        PVE_NODE_IP="10.254.239.1",
+        PVE_HOSTNAME="pve-node1",
+        PROXMOX_VE_IMAGE="ghcr.io/bls-isp/proxmox-ve:1.0.1",
+    )
+    # Simulate NS8 core writing the updated image tag into state/agent.env during update-module
+    (ns8_harness.state_dir / "agent.env").write_text(
+        "PROXMOX_VE_IMAGE=ghcr.io/bls-isp/proxmox-ve:1.0.3\n",
+        encoding="utf-8",
+    )
+
+    pull_script = REPO_ROOT / "imageroot" / "update-module.d" / "20pull_images"
+    res = ns8_harness.run_step(pull_script)
+    assert res.exit_code == 0, f"20pull_images failed: {res.stderr}"
+    ns8_harness.assert_env_dumped()
+
+    # 1. Stale pinned 1.0.1 image must be deleted from state/environment so agent.env's 1.0.3 wins
+    env_after = ns8_harness.env_file.read_text(encoding="utf-8")
+    assert "proxmox-ve:1.0.1" not in env_after, (
+        f"Stale pinned PROXMOX_VE_IMAGE=1.0.1 still present in state/environment:\n{env_after}"
+    )
+
+    # 2. podman pull must pull the updated 1.0.3 image from agent.env
+    podman_cmds = [" ".join(c) for c in ns8_harness.subprocess_calls if c and c[0] == "podman"]
+    assert any("pull" in cmd and "ghcr.io/bls-isp/proxmox-ve:1.0.3" in cmd for cmd in podman_cmds), (
+        f"Expected podman pull ghcr.io/bls-isp/proxmox-ve:1.0.3, got {podman_cmds}"
+    )
+
+    # 3. systemctl try-restart / restart must restart proxmox-ve.service onto the new image
+    sys_cmds = [" ".join(c) for c in ns8_harness.systemctl_calls]
+    assert any(("try-restart" in cmd or "restart" in cmd) and "proxmox-ve" in cmd for cmd in sys_cmds), (
+        f"Expected systemctl try-restart/restart proxmox-ve.service in 20pull_images, got {sys_cmds}"
+    )

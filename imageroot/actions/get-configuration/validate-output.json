@@ -35,6 +35,10 @@
       "type": "boolean",
       "title": "Emergency host port 8006 enabled"
     },
+    "root_password_configured": {
+      "type": "boolean",
+      "title": "Emergency root@pam password configured"
+    },
     "tcp_port": {
       "type": "integer",
       "minimum": 1,
@@ -70,6 +74,14 @@
     "ad_sync_enabled": {
       "type": "boolean",
       "title": "NS8 AD/LDAP realm synchronization active"
+    },
+    "admin_users": {
+      "type": "string",
+      "title": "Comma-separated AD/LDAP admin users"
+    },
+    "admin_groups": {
+      "type": "string",
+      "title": "Comma-separated AD/LDAP admin groups"
     },
     "backup_status": {
       "type": "object",

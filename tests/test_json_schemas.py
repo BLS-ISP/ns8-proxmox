@@ -28,6 +28,7 @@ EXPECTED_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
             "lets_encrypt": True,
             "http2https": True,
             "emergency_port_enabled": False,
+            "root_password": "",
         },
         "invalid": {
             "fqdn": 12345,
@@ -39,6 +40,8 @@ EXPECTED_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
             "domain": "ad.example.org",
             "enable": True,
             "default_realm": True,
+            "admin_users": "genera",
+            "admin_groups": "Domain Admins,admins,administrators",
         },
         "invalid": {
             "domain": 999,
@@ -101,6 +104,9 @@ EXPECTED_OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
             "pve_running": True,
             "user_domain": "ad.example.org",
             "ad_sync_enabled": True,
+            "admin_users": "genera",
+            "admin_groups": "Domain Admins,admins,administrators",
+            "root_password_configured": True,
             "backup_status": {
                 "has_backup_jobs": False,
                 "job_count": 0,

@@ -14,6 +14,8 @@ if _BIN_DIR not in sys.path:
 
 import pve_api  # noqa: E402
 
+DEFAULT_ADMIN_GROUPS = "Domain Admins,admins,administrators"
+
 
 def _env_bool(*keys: str, default: bool = False) -> bool:
     for key in keys:
@@ -37,6 +39,7 @@ def main() -> None:
     lets_encrypt = _env_bool("LETS_ENCRYPT", "TRAEFIK_LETS_ENCRYPT", default=False)
     http2https = _env_bool("HTTP2HTTPS", "TRAEFIK_HTTP2HTTPS", default=True)
     emergency_port_enabled = _env_bool("EMERGENCY_PORT_ENABLED", default=False)
+    root_password_configured = _env_bool("ROOT_PASSWORD_SET", default=False)
 
     try:
         tcp_port = int(os.environ.get("TCP_PORT", "20001") or "20001")
@@ -52,6 +55,12 @@ def main() -> None:
 
     user_domain = (os.environ.get("USER_DOMAIN") or "").strip()
     ad_sync_enabled = _env_bool("AD_SYNC_ENABLED", default=False)
+    admin_users = (os.environ.get("ADMIN_USERS") or "").strip()
+    admin_groups = (
+        os.environ["ADMIN_GROUPS"].strip()
+        if "ADMIN_GROUPS" in os.environ
+        else DEFAULT_ADMIN_GROUPS
+    )
 
     if pve_running:
         backup_status = pve_api.get_backup_status(module_id)
@@ -67,6 +76,7 @@ def main() -> None:
         "lets_encrypt": lets_encrypt,
         "http2https": http2https,
         "emergency_port_enabled": emergency_port_enabled,
+        "root_password_configured": root_password_configured,
         "tcp_port": tcp_port,
         "pve_node_ip": pve_node_ip,
         "pve_hostname": pve_hostname,
@@ -75,6 +85,8 @@ def main() -> None:
         "pve_running": pve_running,
         "user_domain": user_domain,
         "ad_sync_enabled": ad_sync_enabled,
+        "admin_users": admin_users,
+        "admin_groups": admin_groups,
         "backup_status": backup_status,
     }
 

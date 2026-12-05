@@ -7,7 +7,7 @@
 
 ## 1. Objective
 
-1. Allow KMU administrators to bind an existing NethServer 8 user domain (Samba Active Directory or OpenLDAP) into Proxmox VE as an authentication realm with 1 click while preserving `root@pam` fallback access.
+1. Allow KMU administrators to bind an existing NethServer 8 user domain (Samba Active Directory or OpenLDAP) into Proxmox VE as an authentication realm with 1 click — automatically syncing users/groups, granting `Administrator` ACLs on `/` to configured admin users/groups, and opening host firewall access from `podman0` (`10.88.0.0/16`) to `ns8-ldapproxy` — while also supporting an optional emergency `root@pam` password (`chpasswd` without cleartext persistence).
 2. Guarantee NethServer 8 Restic cluster backups remain fast and consistent by backing up **only** Proxmox configuration (`config.db`, keys, module env) and **never** multi-gigabyte open VM disks (`/var/lib/vz`), while actively warning admins in Cockpit (`VM-Backup-Warnampel`) until native Proxmox VM backup jobs (`vzdump` or Proxmox Backup Server) are configured.
 
 ---
@@ -15,7 +15,7 @@
 ## 2. Internal PVE Control Plane Helper (`imageroot/bin/pve_api.py`)
 
 - Executes `podman exec ${MODULE_ID}-pve pvesh <get|create|set|delete> <path> ... --output-format json` (or uses `/var/lib/pve-cluster/ns8-api.token` `ns8-agent@pam!ns8`).
-- Handles container warm-up, non-running states, and unit-test mock environments gracefully without unhandled tracebacks.
+- Retries transient `pve cluster filesystem not online` / `cfs-lock` / `ipcc_send_rec` errors with bounded backoff during container startup and handles unit-test mock environments cleanly.
 
 ---
 
@@ -26,17 +26,22 @@
 {
   "domain": "corp.example.org",
   "enable": true,
-  "default_realm": false
+  "default_realm": true,
+  "admin_users": "genera,administrator",
+  "admin_groups": "Domain Admins,admins,administrators"
 }
 ```
 
 ### 3.2 Behavior (`20sync_realm`)
-- Uses `agent.ldapproxy.Ldapclient` / NS8 `cluster:accountconsumer` domain discovery to retrieve LDAP/AD connection endpoints, base DN, bind DN/credentials, schema (`ad` vs. `rfc2307` / `ldap`), and TLS settings.
+- Validates `domain` existence via `agent.ldapproxy.Ldapproxy().get_domains_list()` (exiting `2` with `validation-failed` on unknown domains), binds the domain via `agent.bind_user_domains([domain])`, and instantiates a fresh `agent.ldapproxy.Ldapproxy().get_domain(domain)` to retrieve `host`, `port`, `base_dn`, `bind_dn`, `bind_password`, and `schema` (`ad` vs. `rfc2307`).
+- **Host Firewall Rule (`podman0 -> ldapproxy`):** Adds a firewalld rich rule (`10.88.0.0/16 -> tcp/<ldapproxy_port> accept`) so the rootful `proxmox1-pve` container can reach `ns8-ldapproxy` on the host, removing stale rules when `enable == false` or the port changes.
 - When `enable == true`:
-  - Creates or updates the corresponding realm in Proxmox `/access/domains` (`type: "ad"` or `type: "ldap"`, setting `user_attr` to `sAMAccountName` for AD or `uid` for OpenLDAP, `default: 1` if `default_realm` is true).
-  - Grants default administrative/audit group mappings or prepares realm sync parameters and persists `USER_DOMAIN` and `AD_SYNC_ENABLED=True` via `agent.set_env` + `agent.dump_env()`.
+  - Creates or updates the corresponding realm in Proxmox `/access/domains` (`type: "ad"` or `type: "ldap"`, setting `base_dn`, `bind_dn`, `password`, `case-sensitive: 0` for AD, `sync-defaults-options: "scope=both,enable-new=1"`, and `default: 1` if `default_realm` is true).
+  - Runs `pvesh create /access/domains/{realm}/sync --scope both --enable-new 1` to populate `/etc/pve/user.cfg`.
+  - Explicitly provisions every `<user>@{realm}` listed in `admin_users` (`pveum user add <user>@{realm}`) and grants `Administrator` on `/` (`pveum acl modify / -user <user>@{realm} -role Administrator`), plus grants `Administrator` on `/` to any synced `<group>-{realm}` matching `admin_groups`.
+  - Persists `USER_DOMAIN`, `AD_SYNC_ENABLED=True`, `AD_ADMIN_USERS`, and `AD_ADMIN_GROUPS` via `agent.set_env` + `agent.dump_env()`.
 - When `enable == false`:
-  - Removes the managed NS8 realm from Proxmox `/access/domains/{realm}` (never touching built-in `pam` or `pve` realms), sets `AD_SYNC_ENABLED=False`, and calls `agent.dump_env()`.
+  - Removes the managed NS8 realm from Proxmox `/access/domains/{realm}` (never touching built-in `pam` or `pve` realms), calls `agent.bind_user_domains([])`, removes the `ldapproxy` firewall rich rule, sets `AD_SYNC_ENABLED=False`, and calls `agent.dump_env()`.
 
 ### 3.3 Output Contract (`validate-output.json`)
 ```json
@@ -57,7 +62,7 @@
 - **Hard Invariant:** `/var/lib/vz`, `${VM_STORAGE_PATH}`, `.qcow2`, `.raw`, `.vma`, and ZFS zvols are **strictly forbidden** in `state-include.conf` and `module-dump-state`.
 
 ### 4.2 Restore & Clone (`restore-module` / `clone-module`)
-- `restore-module/06copyenv` & `50configure`: Restores module environment (remapping deterministic `PVE_NODE_IP=10.254.239.<NODE_ID>` and `PVE_HOSTNAME=pve-node<NODE_ID>` to the target node's `NODE_ID`), restores `config.db` prior to starting `proxmox-ve.service`, calls `agent.dump_env()`, and re-registers Traefik/firewall rules.
+- `restore-module/06copyenv` & `50configure`: Restores module environment (remapping deterministic `PVE_NODE_IP=10.254.239.<NODE_ID>` and `PVE_HOSTNAME=pve-node<NODE_ID>` to the target node's `NODE_ID` without overwriting updated `PROXMOX_VE_IMAGE`), restores `config.db` prior to starting `proxmox-ve.service`, calls `agent.dump_env()`, and re-registers Traefik/firewall rules.
 
 ---
 

@@ -72,15 +72,16 @@ Provide a 1-click installable, privileged (`org.nethserver.rootfull="1"`) NethSe
     "fqdn": "pve.example.org",
     "lets_encrypt": true,
     "http2https": true,
-    "emergency_port_enabled": false
+    "emergency_port_enabled": false,
+    "root_password": ""
   }
   ```
 - **Steps:**
   - `01hostname-validation`: Checks `agent.http_route_in_use(domain=fqdn)` when `fqdn` changes; on collision calls `agent.set_status("validation-failed")`, prints validation error JSON, and exits with code `2`.
-  - `20configure`: Persists module environment variables and calls `agent.dump_env()`.
+  - `20configure`: Persists module environment variables (`ROOT_PASSWORD_SET=True` when a non-empty `root_password` is supplied; cleartext password is **never** written to `environment`) and calls `agent.dump_env()`.
   - `30traefik`: Calls `traefik@node` `set-route` with `url: "https://127.0.0.1:${TCP_PORT}"` and `skip_cert_verify: true` (enabling HTTPS + WSS WebSockets for noVNC/xterm.js).
   - `40firewall`: Opens or closes host TCP port `8006/tcp` via NS8 `node:fwadm` (`add-public-service` / `remove-public-service`) matching `emergency_port_enabled`.
-  - `80start_services`: Restarts `proxmox-ve.service` and waits for `/etc/pve/.version` readiness.
+  - `80start_services`: Restarts `proxmox-ve.service`, waits for `/etc/pve/.version` readiness, and applies `chpasswd` inside `${MODULE_ID}-pve` if `root_password` was provided.
 
 ### 4.3 `get-configuration`
 - **Output (`validate-output.json`):**

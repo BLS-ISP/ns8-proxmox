@@ -449,11 +449,11 @@ def test_pve_container_runtime_units_and_scripts() -> None:
         "ns8-pve-preinit.sh must NOT bind PVE_NODE_IP to loopback 'dev lo' (breaks pmxcfs/corosync non-loopback check)"
     )
 
-    # CI workflow must include live-boot pmxcfs & pvesh smoke gate before pushing images
+    # CI workflow must include live-boot pmxcfs, pvesh realm/user/ACL, & /access/ticket login smoke gate
     ci_wf = (REPO_ROOT / ".github" / "workflows" / "build-images.yml").read_text(encoding="utf-8")
-    assert "/etc/pve" in ci_wf and "/access/domains" in ci_wf and "8006" in ci_wf, (
+    assert "/etc/pve" in ci_wf and "/access/domains" in ci_wf and "/access/ticket" in ci_wf and "8006" in ci_wf, (
         ".github/workflows/build-images.yml must include live-boot smoke test verifying /etc/pve mount, "
-        "pvesh create /access/domains, and https://127.0.0.1:8006"
+        "pvesh /access/domains + user/ACL, /access/ticket login ticket generation, and https://127.0.0.1:8006"
     )
 
 
