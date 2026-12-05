@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read ns8-proxmox configuration, /dev/kvm availability, and Proxmox VM-Backup-Warnampel state."""
+"""Read ns8-proxmox configuration, Traefik instances, /dev/kvm availability, and VM-Backup-Warnampel."""
 
 from __future__ import annotations
 
@@ -8,6 +8,9 @@ import os
 import pathlib
 import re
 import sys
+from typing import Any
+
+import agent
 
 _BIN_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "bin")
 if _BIN_DIR not in sys.path:
@@ -37,9 +40,64 @@ def _split_csv(raw_val: str) -> list[str]:
     return items
 
 
+def _discover_traefik_instances(local_node_id: int) -> list[dict[str, Any]]:
+    """Discover all cluster Traefik instances via `agent.list_service_providers` and Redis keys."""
+    discovered: dict[str, int] = {}
+
+    local_resolved = (agent.resolve_agent_id("traefik@node") or "").strip()
+    local_inst = local_resolved.removeprefix("module/") if local_resolved and local_resolved != "traefik@node" else ""
+    if local_inst:
+        discovered[local_inst] = local_node_id
+
+    try:
+        rdb = agent.redis_connect()
+        providers = agent.list_service_providers(rdb, "traefik", "http")
+        for item in providers if isinstance(providers, list) else []:
+            if not isinstance(item, dict):
+                continue
+            inst = str(item.get("module_id") or item.get("agent_id") or "").strip().removeprefix("module/")
+            if not inst:
+                continue
+            try:
+                nid = int(item.get("node") or local_node_id)
+            except (TypeError, ValueError):
+                nid = local_node_id
+            discovered[inst] = max(1, nid)
+
+        for key in rdb.keys("node/*/default_instance/traefik"):
+            m = re.match(r"^node/(\d+)/default_instance/traefik$", str(key))
+            if not m:
+                continue
+            nid = int(m.group(1))
+            inst = str(rdb.get(key) or "").strip().removeprefix("module/")
+            if inst:
+                discovered[inst] = max(1, nid)
+    except Exception:
+        pass
+
+    if not discovered:
+        fallback_inst = local_inst or f"traefik{local_node_id}"
+        discovered[fallback_inst] = local_node_id
+
+    entries = [
+        {
+            "instance": inst,
+            "node_id": nid,
+            "is_local": (nid == local_node_id) or (inst == local_inst),
+        }
+        for inst, nid in discovered.items()
+    ]
+    entries.sort(key=lambda e: (not e["is_local"], e["node_id"], e["instance"]))
+    return entries
+
+
 def main() -> None:
     module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
-    node_id = os.environ.get("NODE_ID", "1").strip() or "1"
+    node_id_str = os.environ.get("NODE_ID", "1").strip() or "1"
+    try:
+        local_node_id = max(1, int(node_id_str))
+    except ValueError:
+        local_node_id = 1
 
     fqdn = (
         os.environ.get("PVE_FQDN")
@@ -53,13 +111,16 @@ def main() -> None:
     emergency_port_enabled = _env_bool("EMERGENCY_PORT_ENABLED", default=False)
     root_password_configured = _env_bool("ROOT_PASSWORD_SET", default=False)
 
+    traefik_instance = (os.environ.get("TRAEFIK_INSTANCE") or "").strip().removeprefix("module/")
+    available_traefik_instances = _discover_traefik_instances(local_node_id)
+
     try:
         tcp_port = int(os.environ.get("TCP_PORT", "20001") or "20001")
     except ValueError:
         tcp_port = 20001
 
-    pve_node_ip = (os.environ.get("PVE_NODE_IP") or f"10.254.239.{node_id}").strip()
-    pve_hostname = (os.environ.get("PVE_HOSTNAME") or f"pve-node{node_id}").strip()
+    pve_node_ip = (os.environ.get("PVE_NODE_IP") or f"10.254.239.{local_node_id}").strip()
+    pve_hostname = (os.environ.get("PVE_HOSTNAME") or f"pve-node{local_node_id}").strip()
     pve_url = f"https://{fqdn}" if fqdn else ""
 
     kvm_available = os.path.exists("/dev/kvm")
@@ -94,6 +155,8 @@ def main() -> None:
         "http2https": http2https,
         "emergency_port_enabled": emergency_port_enabled,
         "root_password_configured": root_password_configured,
+        "traefik_instance": traefik_instance,
+        "available_traefik_instances": available_traefik_instances,
         "tcp_port": tcp_port,
         "pve_node_ip": pve_node_ip,
         "pve_hostname": pve_hostname,

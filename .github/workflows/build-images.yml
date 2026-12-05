@@ -101,7 +101,7 @@ jobs:
           chmod +x build-images.sh
           ./build-images.sh
 
-      - name: Live-boot Proxmox VE 9 container smoke test (pmxcfs, PVE 9.x, AD/ACL, ticket, restart)
+      - name: Live-boot Proxmox VE 9 container smoke test (pmxcfs, PVE 9.x, live LDAP/AD ticket, podman network reload, restart)
         env:
           PVE_IMAGE: ${{ steps.build.outputs.pve_image }}
         run: |
@@ -113,8 +113,13 @@ jobs:
           echo "==> Loading ${PVE_IMAGE} into rootful Podman for NS8 systemd smoke test..."
           docker save "${PVE_IMAGE}" | sudo podman load
 
+          MOCK_LDAP_PID=""
           cleanup() {
+            if [[ -n "${MOCK_LDAP_PID}" ]]; then
+              kill "${MOCK_LDAP_PID}" >/dev/null 2>&1 || true
+            fi
             sudo podman rm -f pve-ci-smoke >/dev/null 2>&1 || true
+            rm -f /tmp/ns8-mock-ldap.py
           }
           dump_diagnostics() {
             echo "::error::Proxmox VE 9 live-boot smoke test failed — dumping container diagnostics"
@@ -149,6 +154,118 @@ jobs:
           trap cleanup EXIT
           trap dump_diagnostics ERR
 
+          echo "==> Starting lightweight BER LDAPv3 mock Samba AD server on 0.0.0.0:23890..."
+          cat > /tmp/ns8-mock-ldap.py <<'PYEOF'
+          import socketserver
+
+          def ber_len(n):
+              if n < 0x80:
+                  return bytes([n])
+              b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+              return bytes([0x80 | len(b)]) + b
+
+          def ber_tlv(tag, body):
+              return bytes([tag]) + ber_len(len(body)) + body
+
+          def ber_int(val):
+              b = val.to_bytes(max(1, (val.bit_length() + 8) // 8), "big", signed=True)
+              return ber_tlv(0x02, b)
+
+          def ber_enum(val):
+              return ber_tlv(0x0A, bytes([val]))
+
+          def ber_oct(s):
+              return ber_tlv(0x04, s.encode("utf-8") if isinstance(s, str) else s)
+
+          def read_el(buf, off=0):
+              tag, first = buf[off], buf[off + 1]
+              off += 2
+              if first < 0x80:
+                  ln = first
+              else:
+                  nb = first & 0x7F
+                  ln = int.from_bytes(buf[off : off + nb], "big")
+                  off += nb
+              return tag, buf[off : off + ln], off + ln
+
+          def recv_exact(sock, n):
+              out = bytearray()
+              while len(out) < n:
+                  try:
+                      chunk = sock.recv(n - len(out))
+                  except OSError:
+                      return None
+                  if not chunk:
+                      return None
+                  out.extend(chunk)
+              return bytes(out)
+
+          def recv_frame(sock):
+              hdr = recv_exact(sock, 2)
+              if not hdr:
+                  return None
+              fl = hdr[1]
+              ext = b"" if fl < 0x80 else recv_exact(sock, fl & 0x7F)
+              if ext is None:
+                  return None
+              rem = fl if fl < 0x80 else int.from_bytes(ext, "big")
+              body = recv_exact(sock, rem) if rem > 0 else b""
+              return None if body is None else hdr + ext + body
+
+          VALID_BINDS = {
+              ("cn=ldapservice,cn=users,dc=ad,dc=bls-isp,dc=test", "SvcBindPass99!"),
+              ("cn=genera admin,cn=users,dc=ad,dc=bls-isp,dc=test", "SecretAdPass123!"),
+          }
+          USER_DN = "CN=Genera Admin,CN=Users,DC=ad,DC=bls-isp,DC=test"
+
+          def attr(k, vals):
+              return ber_tlv(0x30, ber_oct(k) + ber_tlv(0x31, b"".join(ber_oct(v) for v in vals)))
+
+          class Handler(socketserver.BaseRequestHandler):
+              def handle(self):
+                  while True:
+                      fr = recv_frame(self.request)
+                      if not fr:
+                          break
+                      _, mbody, _ = read_el(fr, 0)
+                      _, mid_b, idx = read_el(mbody, 0)
+                      mid = int.from_bytes(mid_b, "big", signed=True)
+                      op, obody, _ = read_el(mbody, idx)
+                      if op == 0x60:
+                          _, _, bi = read_el(obody, 0)
+                          _, dn_b, bi = read_el(obody, bi)
+                          atag, pw_b = (read_el(obody, bi)[:2]) if bi < len(obody) else (0x80, b"")
+                          dn = dn_b.decode("utf-8", errors="ignore").strip().lower()
+                          pw = pw_b.decode("utf-8", errors="ignore") if atag == 0x80 else ""
+                          rc = 0 if (dn == "" and pw == "") or (dn, pw) in VALID_BINDS else 49
+                          self.request.sendall(ber_tlv(0x30, ber_int(mid) + ber_tlv(0x61, ber_enum(rc) + ber_oct("") + ber_oct(""))))
+                      elif op == 0x63:
+                          lb = obody.lower()
+                          if b"samaccountname" in lb and (b"genera" in lb or b"objectclass" in lb):
+                              at = b"".join([
+                                  attr("sAMAccountName", ["genera"]),
+                                  attr("userPrincipalName", ["genera@bls-isp.test"]),
+                                  attr("mail", ["genera@bls-isp.test"]),
+                                  attr("givenName", ["Genera"]),
+                                  attr("sn", ["Admin"]),
+                                  attr("objectClass", ["top", "person", "organizationalPerson", "user"]),
+                              ])
+                              self.request.sendall(ber_tlv(0x30, ber_int(mid) + ber_tlv(0x64, ber_oct(USER_DN) + ber_tlv(0x30, at))))
+                          self.request.sendall(ber_tlv(0x30, ber_int(mid) + ber_tlv(0x65, ber_enum(0) + ber_oct("") + ber_oct(""))))
+                      elif op == 0x42:
+                          break
+
+          class ReusableTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+              allow_reuse_address = True
+              daemon_threads = True
+
+          ReusableTCPServer(("0.0.0.0", 23890), Handler).serve_forever()
+          PYEOF
+          python3 /tmp/ns8-mock-ldap.py &
+          MOCK_LDAP_PID=$!
+          sleep 1
+          sudo iptables -I INPUT -p tcp --dport 23890 -j ACCEPT 2>/dev/null || true
+
           echo "==> Booting rootful Podman systemd container pve-ci-smoke..."
           sudo podman run -d \
             --name pve-ci-smoke \
@@ -165,55 +282,75 @@ jobs:
 
           wait_pve_ready "initial-boot"
 
-          echo "==> [1/6] Verifying pmxcfs FUSE mount (/etc/pve & /etc/pve/.version)..."
+          PODMAN_GW="$(sudo podman inspect pve-ci-smoke --format '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' | awk '{print $1}')"
+          PODMAN_GW="${PODMAN_GW:-10.88.0.1}"
+          echo "==> Rootful Podman bridge gateway IP: ${PODMAN_GW}"
+
+          echo "==> [1/7] Verifying pmxcfs FUSE mount (/etc/pve & /etc/pve/.version)..."
           sudo podman exec pve-ci-smoke mountpoint -q /etc/pve
           sudo podman exec pve-ci-smoke test -f /etc/pve/.version
           sudo podman exec pve-ci-smoke cat /etc/pve/.members
 
-          echo "==> [2/6] Verifying Proxmox VE 9.x version..."
+          echo "==> [2/7] Verifying Proxmox VE 9.x version..."
           VER_JSON="$(sudo podman exec pve-ci-smoke pvesh get /version --output-format json)"
           echo "Detected PVE version payload: ${VER_JSON}"
           sudo podman exec pve-ci-smoke pvesh get /version --output-format json | jq -e '.version | startswith("9.")'
 
-          echo "==> [3/6] Verifying PVE::Auth::AD realm + sync-defaults-options + user & Administrator ACL..."
+          echo "==> [3/7] Configuring Samba AD realm via PVE::Auth::LDAP (sAMAccountName search-then-bind) -> ${PODMAN_GW}:23890..."
           sudo podman exec pve-ci-smoke pvesh create /access/domains \
             --realm ad.bls-isp.test \
-            --type ad \
-            --server1 127.0.0.1 \
-            --domain ad.bls-isp.test \
+            --type ldap \
+            --server1 "${PODMAN_GW}" \
+            --port 23890 \
+            --mode ldap \
+            --base_dn "DC=ad,DC=bls-isp,DC=test" \
+            --user_attr sAMAccountName \
+            --bind_dn "CN=ldapservice,CN=Users,DC=ad,DC=bls-isp,DC=test" \
+            --password "SvcBindPass99!" \
             --case-sensitive 0 \
-            --sync-defaults-options "scope=both,enable-new=1"
-          sudo podman exec pve-ci-smoke pvesh get /access/domains/ad.bls-isp.test --output-format json
-          sudo podman exec pve-ci-smoke pveum user add genera@ad.bls-isp.test --comment "NS8 AD Admin Smoke Test"
+            --sync-defaults-options "scope=both,enable-new=1" \
+            --check-connection 1
+          sudo podman exec pve-ci-smoke pvesh create /access/domains/ad.bls-isp.test/sync \
+            --scope users \
+            --enable-new 1
           sudo podman exec pve-ci-smoke pveum acl modify / -user genera@ad.bls-isp.test -role Administrator
           USER_JSON="$(sudo podman exec pve-ci-smoke pvesh get /access/users/genera@ad.bls-isp.test --output-format json)"
           echo "${USER_JSON}"
           ACL_JSON="$(sudo podman exec pve-ci-smoke pvesh get /access/acl --output-format json)"
           grep -qF "genera@ad.bls-isp.test" <<< "${ACL_JSON}"
 
-          echo "==> [4/6] Verifying root@pam chpasswd + interactive login ticket via pvesh and HTTPS API..."
+          echo "==> [4/7] Simulating firewall reload + sudo podman network reload pve-ci-smoke..."
+          if command -v firewall-cmd >/dev/null 2>&1 && sudo systemctl is-active --quiet firewalld; then
+            sudo firewall-cmd --reload
+            sudo firewall-cmd --add-port=23890/tcp || true
+          fi
+          sudo podman network reload pve-ci-smoke
+          sudo iptables -C INPUT -p tcp --dport 23890 -j ACCEPT 2>/dev/null || \
+            sudo iptables -I INPUT -p tcp --dport 23890 -j ACCEPT 2>/dev/null || true
+
+          echo "==> [5/7] Verifying LIVE end-to-end AD/LDAP login ticket (genera@ad.bls-isp.test) over HTTPS :18006..."
+          BAD_CODE="$(curl -sk -o /dev/null -w '%{http_code}' -X POST \
+            -d 'username=genera&realm=ad.bls-isp.test&password=WrongPassword!' \
+            https://127.0.0.1:18006/api2/json/access/ticket)"
+          echo "Wrong-password AD login HTTP status: ${BAD_CODE}"
+          [[ "${BAD_CODE}" == "401" ]]
+
+          AD_TICKET_HTTP="$(curl -skf \
+            -d 'username=genera&realm=ad.bls-isp.test&password=SecretAdPass123!' \
+            https://127.0.0.1:18006/api2/json/access/ticket)"
+          jq -e '.data.ticket | startswith("PVE:genera@ad.bls-isp.test:")' <<< "${AD_TICKET_HTTP}" >/dev/null
+          jq -e '.data.CSRFPreventionToken | length > 5' <<< "${AD_TICKET_HTTP}" >/dev/null
+          echo "==> LIVE AD/LDAP login ticket issued: $(jq -c '{username: .data.username, ticket_prefix: (.data.ticket | split(":")[0:3] | join(":")), has_csrf: true}' <<< "${AD_TICKET_HTTP}")"
+
+          echo "==> [6/7] Verifying root@pam chpasswd + container restart persistence..."
           SMOKE_ROOT_PW="CiSmoke-$(openssl rand -hex 10)"
           printf 'root:%s\n' "${SMOKE_ROOT_PW}" | sudo podman exec -i pve-ci-smoke chpasswd
-          TICKET_CLI="$(sudo podman exec pve-ci-smoke pvesh create /access/ticket \
-            --username root@pam \
-            --password "${SMOKE_ROOT_PW}" \
-            --output-format json)"
-          grep -qF '"ticket"' <<< "${TICKET_CLI}"
-          grep -qF 'PVE:root@pam:' <<< "${TICKET_CLI}"
-          TICKET_HTTP="$(curl -skf -X POST https://127.0.0.1:18006/api2/json/access/ticket \
-            --data-urlencode 'username=root@pam' \
-            --data-urlencode "password=${SMOKE_ROOT_PW}")"
-          grep -qF 'PVE:root@pam:' <<< "${TICKET_HTTP}"
-          grep -qF '"CSRFPreventionToken"' <<< "${TICKET_HTTP}"
-
-          echo "==> [5/6] Verifying container restart persistence (pmxcfs quorum, AD realm/ACL, login ticket)..."
           sudo podman restart pve-ci-smoke
           wait_pve_ready "post-restart"
-          sudo podman exec pve-ci-smoke mountpoint -q /etc/pve
-          sudo podman exec pve-ci-smoke test -f /etc/pve/.version
-          sudo podman exec pve-ci-smoke pvesh get /access/domains/ad.bls-isp.test --output-format json
-          ACL_AFTER_RESTART="$(sudo podman exec pve-ci-smoke pvesh get /access/acl --output-format json)"
-          grep -qF "genera@ad.bls-isp.test" <<< "${ACL_AFTER_RESTART}"
+          AD_TICKET_AFTER_RESTART="$(curl -skf \
+            -d 'username=genera&realm=ad.bls-isp.test&password=SecretAdPass123!' \
+            https://127.0.0.1:18006/api2/json/access/ticket)"
+          grep -qF 'PVE:genera@ad.bls-isp.test:' <<< "${AD_TICKET_AFTER_RESTART}"
           TICKET_AFTER_RESTART="$(curl -skf -X POST https://127.0.0.1:18006/api2/json/access/ticket \
             --data-urlencode 'username=root@pam' \
             --data-urlencode "password=${SMOKE_ROOT_PW}")"
@@ -221,13 +358,13 @@ jobs:
           sudo podman exec pve-ci-smoke pveum user delete genera@ad.bls-isp.test
           sudo podman exec pve-ci-smoke pvesh delete /access/domains/ad.bls-isp.test
 
-          echo "==> [6/6] Verifying HTTPS WebUI on https://127.0.0.1:8006/ and published port..."
+          echo "==> [7/7] Verifying HTTPS WebUI on https://127.0.0.1:8006/ and published port..."
           HTML_IN="$(sudo podman exec pve-ci-smoke curl -skf https://127.0.0.1:8006/)"
           grep -qi "proxmox" <<< "${HTML_IN}"
           HTML_HOST="$(curl -skf https://127.0.0.1:18006/)"
           grep -qi "proxmox" <<< "${HTML_HOST}"
 
-          echo "==> Live-boot Proxmox VE 9 smoke test (including restart persistence) PASSED 100%!"
+          echo "==> Live-boot Proxmox VE 9 + Samba AD/LDAP ticket + podman network reload smoke test PASSED 100%!"
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'

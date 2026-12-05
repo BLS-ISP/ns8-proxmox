@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
-"""Configure NS8 Traefik HTTPS reverse-proxy route for Proxmox VE WebUI & noVNC WebSockets."""
+"""Configure NS8 Traefik HTTPS reverse-proxy route (local localhost or remote node over wg0)."""
 
 from __future__ import annotations
 
 import json
 import os
+import pathlib
 import sys
 
 import agent
 import agent.tasks
+
+_BIN_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "bin")
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
+
+import pve_api  # noqa: E402
 
 
 def _read_stdin_json() -> dict:
@@ -29,6 +36,7 @@ def _env_bool(key: str, default: bool = False) -> bool:
 def main() -> None:
     data = _read_stdin_json()
     module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
+    node_id = os.environ.get("NODE_ID", "1").strip() or "1"
     tcp_port = os.environ.get("TCP_PORT", "20001").strip() or "20001"
 
     fqdn = str(
@@ -52,20 +60,80 @@ def main() -> None:
     if not fqdn:
         return
 
-    traefik_id = agent.resolve_agent_id("traefik@node") or "traefik@node"
+    local_traefik_id = agent.resolve_agent_id("traefik@node") or "traefik@node"
+    local_instance = local_traefik_id.removeprefix("module/")
 
-    res = agent.tasks.run(
-        agent_id=traefik_id,
-        action="set-route",
-        data={
-            "instance": module_id,
-            "url": f"https://127.0.0.1:{tcp_port}",
-            "host": fqdn,
-            "lets_encrypt": lets_encrypt,
-            "http2https": http2https,
-            "skip_cert_verify": True,
-        },
-    )
+    if "traefik_instance" in data:
+        requested_instance = str(data.get("traefik_instance") or "").strip().removeprefix("module/")
+    else:
+        requested_instance = os.environ.get("TRAEFIK_INSTANCE", "").strip().removeprefix("module/")
+
+    prev_instance = os.environ.get("PREV_TRAEFIK_INSTANCE", "").strip().removeprefix("module/")
+
+    is_remote = bool(requested_instance and requested_instance != local_instance)
+    if is_remote:
+        target_traefik_id = f"module/{requested_instance}"
+        wg_ip = (os.environ.get("WG_IP") or "").strip()
+        if not wg_ip:
+            try:
+                wg_ip = pve_api.detect_node_wg_ip(node_id, rdb=agent.redis_connect())
+            except Exception:
+                wg_ip = pve_api.detect_node_wg_ip(node_id)
+        backend_url = f"https://{wg_ip}:{tcp_port}" if wg_ip else f"https://127.0.0.1:{tcp_port}"
+    else:
+        target_traefik_id = local_traefik_id
+        backend_url = f"https://127.0.0.1:{tcp_port}"
+
+    # Clean up route on previous Traefik instance if the admin switched ingress nodes
+    old_traefik_id = f"module/{prev_instance}" if prev_instance else local_traefik_id
+    if old_traefik_id != target_traefik_id:
+        try:
+            agent.tasks.run(
+                agent_id=old_traefik_id,
+                action="delete-route",
+                data={"instance": module_id},
+            )
+        except Exception:
+            pass
+
+    route_payload = {
+        "instance": module_id,
+        "url": backend_url,
+        "host": fqdn,
+        "lets_encrypt": lets_encrypt,
+        "http2https": http2https,
+        "skip_cert_verify": True,
+    }
+
+    try:
+        res = agent.tasks.run(
+            agent_id=target_traefik_id,
+            action="set-route",
+            data=route_payload,
+        )
+    except Exception as exc:
+        if not is_remote:
+            raise
+        print(
+            f"<4>Remote Traefik {target_traefik_id} set-route failed ({exc}); falling back to {local_traefik_id}",
+            file=sys.stderr,
+        )
+        res = {"exit_code": 403, "error": str(exc)}
+
+    if is_remote and isinstance(res, dict) and res.get("exit_code", 0) != 0:
+        print(
+            f"<4>Remote Traefik {target_traefik_id} returned rc={res.get('exit_code')}; falling back to {local_traefik_id}",
+            file=sys.stderr,
+        )
+        agent.set_env("TRAEFIK_INSTANCE", "")
+        agent.dump_env()
+        fallback_payload = dict(route_payload, url=f"https://127.0.0.1:{tcp_port}")
+        res = agent.tasks.run(
+            agent_id=local_traefik_id,
+            action="set-route",
+            data=fallback_payload,
+        )
+
     if isinstance(res, dict) and "exit_code" in res:
         agent.assert_exp(res["exit_code"] == 0, f"Traefik set-route failed: {res.get('error', '')}")
 

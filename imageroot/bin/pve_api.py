@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Proxmox VE CLI API helper for NethServer 8 (ns8-proxmox).
+"""Proxmox VE CLI API & container network helper for NethServer 8 (ns8-proxmox).
 
 Executes `podman exec ${MODULE_ID}-pve pvesh <get|create|set|delete> <path> ... --output-format json`
 with exponential retry-with-backoff when `pmxcfs` (`/etc/pve` cluster filesystem) is still coming
-online during container startup, and graceful handling in stopped or mock/test environments.
+online during container startup, provides `reload_container_network()` to restore rootful Podman
+netavark/iptables port forwarding after NS8 `firewall-cmd --reload`, and handles stopped or mock/test
+environments gracefully.
 """
 
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import subprocess
@@ -46,6 +49,44 @@ def get_container_name(module_id: str | None = None) -> str:
     return f"{get_module_id(module_id)}-pve"
 
 
+def detect_node_wg_ip(node_id: str | int | None = None, rdb: Any = None) -> str:
+    """Detect local NS8 node's WireGuard `wg0` IPv4 (`10.5.4.<NODE_ID>`) via Redis or `ip -j addr`."""
+    nid = str(node_id or os.environ.get("NODE_ID") or "1").strip()
+
+    if rdb is not None:
+        try:
+            raw_vpn = rdb.hget(f"node/{nid}/vpn", "ip_address")
+            if raw_vpn:
+                cand = str(raw_vpn).split("/", 1)[0].strip()
+                addr = ipaddress.ip_address(cand)
+                if addr.version == 4 and not addr.is_loopback:
+                    return cand
+        except Exception:
+            pass
+
+    try:
+        cp = subprocess.run(
+            ["ip", "-4", "-j", "addr", "show", "wg0"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cp.returncode == 0 and cp.stdout.strip():
+            ifaces = json.loads(cp.stdout)
+            for iface in ifaces if isinstance(ifaces, list) else []:
+                for ai in iface.get("addr_info", []) if isinstance(iface, dict) else []:
+                    cand = str(ai.get("local") or "").strip()
+                    if not cand:
+                        continue
+                    addr = ipaddress.ip_address(cand)
+                    if addr.version == 4 and not addr.is_loopback:
+                        return cand
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+
+    return ""
+
+
 def is_transient_cfs_error(error_text: str) -> bool:
     """Return True if `pvesh` failed due to transient `pmxcfs` warm-up (`cfs-lock` / not online)."""
     lower = (error_text or "").lower()
@@ -78,6 +119,71 @@ def wait_for_pmxcfs_online(
         if now >= deadline:
             return False
         time.sleep(min(poll_interval_sec, max(0.05, deadline - now)))
+
+
+def reload_container_network(
+    module_id: str | None = None,
+    tcp_port: int | str | None = None,
+) -> bool:
+    """Restore rootful Podman DNAT/FORWARD rules wiped by `firewall-cmd --reload` (`fwadm`).
+
+    Executes `podman network reload <ctr>` (falling back to `podman network reload --all`),
+    then verifies `https://127.0.0.1:${TCP_PORT}/api2/json/version` when the service is active,
+    restarting `proxmox-ve.service` if the published port is still unreachable.
+    """
+    mod_id = get_module_id(module_id)
+    ctr = get_container_name(mod_id)
+    port_str = str(tcp_port or os.environ.get("TCP_PORT") or "20001").strip()
+
+    reloaded = False
+    try:
+        cp_reload = subprocess.run(
+            ["podman", "network", "reload", ctr],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cp_reload.returncode == 0:
+            reloaded = True
+        else:
+            cp_all = subprocess.run(
+                ["podman", "network", "reload", "--all"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            reloaded = cp_all.returncode == 0
+    except OSError:
+        return False
+
+    # Verify published localhost backend port responds if proxmox-ve.service is currently active
+    try:
+        cp_active = subprocess.run(
+            ["systemctl", "is-active", "proxmox-ve.service"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cp_active.returncode == 0 and is_container_running(mod_id):
+            cp_probe = subprocess.run(
+                ["curl", "-skf", "-m", "5", f"https://127.0.0.1:{port_str}/api2/json/version"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if cp_probe.returncode != 0:
+                subprocess.run(
+                    ["systemctl", "restart", "proxmox-ve.service"],
+                    stdout=sys.stderr,
+                    stderr=sys.stderr,
+                    check=False,
+                )
+                wait_for_pmxcfs_online(mod_id, timeout_sec=30.0, poll_interval_sec=1.0)
+                return True
+    except OSError:
+        pass
+
+    return reloaded
 
 
 def _serialize_param_value(val: Any) -> str:
@@ -221,7 +327,6 @@ def request(
     try:
         return json.loads(raw_out)
     except json.JSONDecodeError:
-        # Some Proxmox endpoints return plain string tokens/messages even with --output-format json
         return raw_out
 
 
@@ -299,7 +404,6 @@ def pvesh_delete(
     )
 
 
-# Short aliases for convenience
 get = pvesh_get
 create = pvesh_create
 set_config = pvesh_set
@@ -342,6 +446,9 @@ class PveApi:
 
     def wait_ready(self, timeout_sec: float = 45.0) -> bool:
         return wait_for_pmxcfs_online(self.module_id, timeout_sec=timeout_sec)
+
+    def reload_network(self, tcp_port: int | str | None = None) -> bool:
+        return reload_container_network(self.module_id, tcp_port=tcp_port)
 
     def get(self, api_path: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
         return pvesh_get(api_path, params=params, module_id=self.module_id, **kwargs)

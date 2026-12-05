@@ -29,6 +29,7 @@ EXPECTED_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
             "http2https": True,
             "emergency_port_enabled": False,
             "root_password": "",
+            "traefik_instance": "traefik1",
         },
         "invalid": {
             "fqdn": 12345,
@@ -122,6 +123,14 @@ EXPECTED_OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
             "admin_groups_list": ["Domain Admins", "admins", "administrators"],
             "pve_role": "Administrator",
             "root_password_configured": True,
+            "traefik_instance": "traefik1",
+            "available_traefik_instances": [
+                {
+                    "instance": "traefik1",
+                    "node_id": 1,
+                    "is_local": True,
+                }
+            ],
             "backup_status": {
                 "has_backup_jobs": False,
                 "job_count": 0,

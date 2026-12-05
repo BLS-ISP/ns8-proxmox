@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Synchronize or remove an NS8 Samba AD / OpenLDAP user domain in Proxmox VE /access/domains.
 
-Performs end-to-end Proxmox AD/LDAP login & ACL readiness using strictly `cluster:accountconsumer`-permitted
-NS8 APIs (`Ldapproxy().get_domains_list()`, `agent.bind_user_domains()`, `Ldapproxy().get_domain()`, and
-`agent.ldapclient.Ldapclient.factory(**dom_cfg)`):
-1. Opens NS8 host firewall (`10.88.0.0/16` rootful Podman bridge -> `tcp/<ldapproxy_port>`).
-2. Binds NS8 user domain and configures `/access/domains/<realm>` (`sync-defaults-options`, `case-sensitive=0`).
-3. Triggers `pvesh create /access/domains/<realm>/sync --scope both --enable-new 1` to populate `/etc/pve/user.cfg`.
-4. Accepts `admin_users` and `admin_groups` as either string arrays or comma-separated strings, resolves
-   space-containing AD group members via `Ldapclient.get_group`, provisions `<user>@<realm>` in `/access/users`,
-   and grants `pve_role` (default `Administrator`) on `/` (`propagate: True`) to matching users and synced groups.
+Performs end-to-end Proxmox AD/LDAP login & ACL readiness (`v1.2.2`):
+1. Opens NS8 host firewall (`10.88.0.0/16` + inspected Podman subnet -> `tcp/<ldapproxy_port>`) and
+   IMMEDIATELY runs `pve_api.reload_container_network()` (`podman network reload <ctr>`) so `fwadm`'s
+   `firewall-cmd --reload` never breaks Podman's `-p 127.0.0.1:${TCP_PORT}:8006` port forwarding.
+2. Uses Proxmox `PVE::Auth::LDAP` (`type="ldap"`, `user_attr="sAMAccountName"` for AD vs `"uid"` for
+   OpenLDAP, `base_dn`, `bind_dn`, `password`, `case-sensitive=0`) so Samba AD searches `(sAMAccountName=...)`
+   and binds with the user's exact Entry DN (immune to `userPrincipalName` mismatches), automatically
+   migrating any legacy `type="ad"` realm in `/access/domains`.
+3. Triggers `pvesh create /access/domains/<realm>/sync --scope both --enable-new 1` and grants `pve_role`
+   (default `Administrator`) on `/` (`propagate: True`) to provisioned users, AD group members, and synced groups.
 """
 
 from __future__ import annotations
@@ -74,70 +75,161 @@ def _normalize_principal_list(raw_val: Any) -> list[str]:
     return items
 
 
-def _build_ldapproxy_rich_rule(port: int, subnet: str = PODMAN_BRIDGE_SUBNET) -> str:
-    return f'rule family="ipv4" source address="{subnet}" port port="{port}" protocol="tcp" accept'
-
-
-def _remove_ldapproxy_firewall_rule(prev_rule: str) -> None:
-    rule = (prev_rule or "").strip()
-    if not rule:
-        return
-    try:
-        agent.remove_rich_rules([rule])
-    except Exception:
-        pass
-
-    for zone_args in ([], ["--zone=podman"]):
-        try:
-            subprocess.run(
-                ["firewall-cmd", *zone_args, f"--remove-rich-rule={rule}"],
-                stdout=sys.stderr,
-                stderr=sys.stderr,
-                check=False,
-            )
-            subprocess.run(
-                ["firewall-cmd", "--permanent", *zone_args, f"--remove-rich-rule={rule}"],
-                stdout=sys.stderr,
-                stderr=sys.stderr,
-                check=False,
-            )
-        except OSError:
-            pass
-
-
-def _apply_ldapproxy_firewall_rule(port: int, prev_rule: str) -> str:
-    new_rule = _build_ldapproxy_rich_rule(port)
-    if prev_rule and prev_rule.strip() != new_rule:
-        _remove_ldapproxy_firewall_rule(prev_rule)
-
-    agent.add_rich_rules([new_rule])
+def _discover_podman_subnets(module_id: str) -> list[str]:
+    """Return `10.88.0.0/16` plus any custom rootful Podman IPv4 subnet attached to `${MODULE_ID}-pve`."""
+    subnets: list[str] = [PODMAN_BRIDGE_SUBNET]
+    default_net = ipaddress.ip_network(PODMAN_BRIDGE_SUBNET)
+    ctr_name = pve_api.get_container_name(module_id)
 
     try:
-        cp_zones = subprocess.run(
-            ["firewall-cmd", "--get-zones"],
+        cp = subprocess.run(
+            [
+                "podman",
+                "inspect",
+                "-f",
+                "{{range .NetworkSettings.Networks}}{{.IPAddress}}/{{.IPPrefixLen}} {{end}}",
+                ctr_name,
+            ],
             capture_output=True,
             text=True,
             check=False,
         )
-        zones = (cp_zones.stdout or "").split()
-        target_zones = ["public"] + (["podman"] if "podman" in zones else [])
-        for zn in target_zones:
-            subprocess.run(
-                ["firewall-cmd", f"--zone={zn}", f"--add-rich-rule={new_rule}"],
-                stdout=sys.stderr,
-                stderr=sys.stderr,
-                check=False,
-            )
-            subprocess.run(
-                ["firewall-cmd", "--permanent", f"--zone={zn}", f"--add-rich-rule={new_rule}"],
-                stdout=sys.stderr,
-                stderr=sys.stderr,
-                check=False,
-            )
+        if cp.returncode == 0 and cp.stdout:
+            for token in cp.stdout.split():
+                if "/" not in token:
+                    continue
+                try:
+                    net = ipaddress.ip_network(token.strip(), strict=False)
+                except ValueError:
+                    continue
+                if net.version == 4 and not net.is_loopback and not net.subnet_of(default_net):
+                    cidr_str = str(net)
+                    if cidr_str not in subnets:
+                        subnets.append(cidr_str)
     except OSError:
         pass
 
-    return new_rule
+    return subnets
+
+
+def _build_ldapproxy_rich_rule(port: int, subnet: str = PODMAN_BRIDGE_SUBNET) -> str:
+    return f'rule family="ipv4" source address="{subnet}" port port="{port}" protocol="tcp" accept'
+
+
+def _split_stored_rules(raw_rules: str) -> list[str]:
+    return [r.strip() for r in (raw_rules or "").split(";") if r.strip()]
+
+
+def _remove_ldapproxy_firewall_rule(module_id: str, prev_rules_raw: str) -> None:
+    rules = _split_stored_rules(prev_rules_raw)
+    if not rules:
+        return
+    try:
+        agent.remove_rich_rules(rules)
+    except Exception:
+        pass
+
+    for rule in rules:
+        for zone_args in ([], ["--zone=podman"]):
+            try:
+                subprocess.run(
+                    ["firewall-cmd", *zone_args, f"--remove-rich-rule={rule}"],
+                    stdout=sys.stderr,
+                    stderr=sys.stderr,
+                    check=False,
+                )
+                subprocess.run(
+                    ["firewall-cmd", "--permanent", *zone_args, f"--remove-rich-rule={rule}"],
+                    stdout=sys.stderr,
+                    stderr=sys.stderr,
+                    check=False,
+                )
+            except OSError:
+                pass
+
+    # Restore Podman DNAT/FORWARD rules wiped by `firewall-cmd --reload`
+    pve_api.reload_container_network(module_id)
+
+
+def _apply_ldapproxy_firewall_rule(module_id: str, port: int, prev_rules_raw: str) -> str:
+    subnets = _discover_podman_subnets(module_id)
+    desired_rules = [_build_ldapproxy_rich_rule(port, sub) for sub in subnets]
+    prev_rules = _split_stored_rules(prev_rules_raw)
+
+    stale_rules = [r for r in prev_rules if r not in desired_rules]
+    if stale_rules:
+        try:
+            agent.remove_rich_rules(stale_rules)
+        except Exception:
+            pass
+        for stale in stale_rules:
+            for zone_args in ([], ["--zone=podman"]):
+                try:
+                    subprocess.run(
+                        ["firewall-cmd", *zone_args, f"--remove-rich-rule={stale}"],
+                        stdout=sys.stderr,
+                        stderr=sys.stderr,
+                        check=False,
+                    )
+                    subprocess.run(
+                        ["firewall-cmd", "--permanent", *zone_args, f"--remove-rich-rule={stale}"],
+                        stdout=sys.stderr,
+                        stderr=sys.stderr,
+                        check=False,
+                    )
+                except OSError:
+                    pass
+
+    already_active = False
+    if set(prev_rules) == set(desired_rules):
+        try:
+            active_on_node = set(agent.list_rich_rules())
+            if set(desired_rules).issubset(active_on_node):
+                already_active = True
+        except Exception:
+            already_active = False
+
+    if not already_active:
+        agent.add_rich_rules(desired_rules)
+
+        try:
+            cp_zones = subprocess.run(
+                ["firewall-cmd", "--get-zones"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            zones = (cp_zones.stdout or "").split()
+            target_zones = ["public"] + (["podman"] if "podman" in zones else [])
+            for rule in desired_rules:
+                for zn in target_zones:
+                    subprocess.run(
+                        ["firewall-cmd", f"--zone={zn}", f"--add-rich-rule={rule}"],
+                        stdout=sys.stderr,
+                        stderr=sys.stderr,
+                        check=False,
+                    )
+                    subprocess.run(
+                        ["firewall-cmd", "--permanent", f"--zone={zn}", f"--add-rich-rule={rule}"],
+                        stdout=sys.stderr,
+                        stderr=sys.stderr,
+                        check=False,
+                    )
+            if "trusted" in zones:
+                for sub in subnets:
+                    subprocess.run(
+                        ["firewall-cmd", "--zone=trusted", f"--add-source={sub}"],
+                        stdout=sys.stderr,
+                        stderr=sys.stderr,
+                        check=False,
+                    )
+        except OSError:
+            pass
+
+    # CRITICAL: Restore rootful Podman DNAT/FORWARD rules (`127.0.0.1:${TCP_PORT} -> :8006`) after firewall reload!
+    pve_api.reload_container_network(module_id)
+
+    return ";".join(desired_rules)
 
 
 def _is_valid_non_loopback_ip(raw_ip: str) -> bool:
@@ -148,12 +240,33 @@ def _is_valid_non_loopback_ip(raw_ip: str) -> bool:
     return not (addr.is_loopback or addr.is_unspecified or addr.is_multicast)
 
 
+def _probe_tcp_from_container(ctr_name: str, host: str, port: int) -> bool:
+    try:
+        cp = subprocess.run(
+            [
+                "podman",
+                "exec",
+                ctr_name,
+                "bash",
+                "-c",
+                f"timeout 2 bash -c '</dev/tcp/{host}/{port}'",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return cp.returncode == 0
+    except OSError:
+        return False
+
+
 def _resolve_container_reachable_servers(
     raw_host: str,
+    port: int,
     module_id: str,
     node_id: str,
 ) -> tuple[str, str | None]:
-    """Resolve `ldapproxy` host endpoints reachable from inside rootful Podman container `${MODULE_ID}-pve`."""
+    """Resolve and TCP-verify `ldapproxy` host endpoints reachable from inside `${MODULE_ID}-pve`."""
     cleaned = raw_host.strip()
     if cleaned and cleaned.lower() not in ("127.0.0.1", "localhost", "::1"):
         return cleaned, None
@@ -205,17 +318,21 @@ def _resolve_container_reachable_servers(
 
     try:
         rdb = agent.redis_connect()
-        wg_ip = rdb.hget(f"node/{node_id}/vpn", "ip_address")
+        wg_ip = pve_api.detect_node_wg_ip(node_id, rdb=rdb)
         if wg_ip:
-            _add(str(wg_ip))
+            _add(wg_ip)
     except Exception:
         pass
 
     if not candidates:
         return "host.containers.internal", None
 
-    server1 = candidates[0]
-    server2 = candidates[1] if len(candidates) > 1 else None
+    # Prefer whichever candidate responds to live TCP connect from inside `${MODULE_ID}-pve`
+    reachable = [ip for ip in candidates if _probe_tcp_from_container(ctr_name, ip, port)]
+    ordered = reachable + [ip for ip in candidates if ip not in reachable]
+
+    server1 = ordered[0]
+    server2 = ordered[1] if len(ordered) > 1 else None
     return server1, server2
 
 
@@ -243,9 +360,6 @@ def _discover_group_members_via_ldapclient(
 ) -> list[str]:
     """Resolve members of `admin_groups` (including space-containing AD groups like `Domain Admins`)
     directly via NS8's host-side `agent.ldapclient.Ldapclient`.
-
-    Note: upstream `LdapclientBase.__enter__()` executes `pass` (returning `None`), so we instantiate
-    `lc` first and enter `with lc:` without `as` so `lc` stays valid and unbinds cleanly on exit.
     """
     if not admin_groups:
         return []
@@ -432,7 +546,7 @@ def main() -> None:
         existing_domains = []
 
     if not enable:
-        realm_type = os.environ.get("PVE_REALM_TYPE", "ad") or "ad"
+        realm_type = os.environ.get("PVE_REALM_TYPE", "ldap") or "ldap"
         for item in existing_domains:
             if isinstance(item, dict) and item.get("realm") == realm:
                 item_type = str(item.get("type", "")).lower()
@@ -447,7 +561,7 @@ def main() -> None:
                 raise_on_error=False,
             )
 
-        _remove_ldapproxy_firewall_rule(prev_rich_rule)
+        _remove_ldapproxy_firewall_rule(module_id, prev_rich_rule)
         agent.bind_user_domains([])
 
         agent.set_env("USER_DOMAIN", "")
@@ -460,7 +574,7 @@ def main() -> None:
             {
                 "status": "ok",
                 "realm": realm,
-                "type": realm_type if realm_type in ("ad", "ldap") else "ad",
+                "type": realm_type if realm_type in ("ad", "ldap") else "ldap",
                 "pve_role": pve_role,
                 "synced_admins": [],
                 "synced_groups": [],
@@ -481,54 +595,71 @@ def main() -> None:
         sys.exit(2)
 
     schema = str(dom_cfg.get("schema") or "ad").strip().lower()
-    realm_type = "ad" if schema == "ad" else "ldap"
+    # Always configure Proxmox `PVE::Auth::LDAP` (`type="ldap"`) with `user_attr="sAMAccountName"` for AD
+    # so Proxmox searches via `bind_dn` and binds with the user's exact Entry DN (never failing on UPN mismatches!)
+    realm_type = "ldap"
 
     raw_host = str(dom_cfg.get("host") or "127.0.0.1").strip()
     is_local_ldapproxy = raw_host.lower() in ("127.0.0.1", "localhost", "::1")
-    server1, server2 = _resolve_container_reachable_servers(raw_host, module_id, node_id)
-
     use_tls = False if is_local_ldapproxy else bool(dom_cfg.get("tls", False))
     port = int(dom_cfg.get("port") or (636 if use_tls else 389))
-    base_dn = str(dom_cfg.get("user_dn") or dom_cfg.get("base_dn") or "").strip()
+
+    # Open NS8 host firewall + reload Podman container network BEFORE probing TCP or syncing Proxmox!
+    if is_local_ldapproxy:
+        active_rich_rule = _apply_ldapproxy_firewall_rule(module_id, port, prev_rich_rule)
+    else:
+        _remove_ldapproxy_firewall_rule(module_id, prev_rich_rule)
+        active_rich_rule = ""
+
+    server1, server2 = _resolve_container_reachable_servers(raw_host, port, module_id, node_id)
+
+    raw_base_dn = str(dom_cfg.get("base_dn") or dom_cfg.get("user_dn") or "").strip()
+    if schema == "ad":
+        computed_base_dn = raw_base_dn or ",".join(f"DC={part}" for part in domain.split(".") if part)
+        user_attr = "sAMAccountName"
+    else:
+        computed_base_dn = raw_base_dn or ",".join(f"dc={part}" for part in domain.split(".") if part)
+        user_attr = "uid"
+
     bind_dn = str(dom_cfg.get("bind_dn") or "").strip()
     bind_password = str(dom_cfg.get("bind_password") or "")
 
-    if is_local_ldapproxy:
-        active_rich_rule = _apply_ldapproxy_firewall_rule(port, prev_rich_rule)
-    else:
-        _remove_ldapproxy_firewall_rule(prev_rich_rule)
-        active_rich_rule = ""
-
+    # Note: Do NOT pass `domain` on `type="ldap"` (`domain` is only defined in `PVE::Auth::AD`)!
     params: dict[str, Any] = {
         "server1": server1,
         "port": port,
+        "mode": "ldaps" if use_tls else "ldap",
+        "base_dn": computed_base_dn,
+        "user_attr": user_attr,
         "default": default_realm,
-        "secure": use_tls,
+        "case-sensitive": False,
         "sync-defaults-options": "scope=both,enable-new=1",
         "comment": f"Managed by NS8 ns8-proxmox ({domain})",
     }
     if server2:
         params["server2"] = server2
-
-    if realm_type == "ad":
-        params["domain"] = domain
-        params["case-sensitive"] = False
-        if base_dn:
-            params["base_dn"] = base_dn
-    else:
-        params["base_dn"] = base_dn or ",".join(f"dc={part}" for part in domain.split(".") if part)
-        params["user_attr"] = "uid"
-
+    if schema == "ad":
+        params["group_name_attr"] = "sAMAccountName"
+        params["filter"] = "(&(objectClass=user)(objectCategory=person))"
     if bind_dn:
         params["bind_dn"] = bind_dn
     if bind_password:
         params["password"] = bind_password
 
-    already_exists = any(
-        isinstance(item, dict) and item.get("realm") == realm
-        for item in existing_domains
+    existing_entry = next(
+        (item for item in existing_domains if isinstance(item, dict) and item.get("realm") == realm),
+        None,
     )
-    if already_exists:
+    if existing_entry is not None and str(existing_entry.get("type") or "").lower() != realm_type:
+        # Migrate legacy `type="ad"` realm -> `type="ldap"` (`user_attr="sAMAccountName"`)
+        pve_api.pvesh_delete(
+            f"/access/domains/{realm}",
+            module_id=module_id,
+            raise_on_error=False,
+        )
+        existing_entry = None
+
+    if existing_entry is not None:
         pve_api.pvesh_set(f"/access/domains/{realm}", params=params, module_id=module_id)
     else:
         create_params = {"realm": realm, "type": realm_type, **params}

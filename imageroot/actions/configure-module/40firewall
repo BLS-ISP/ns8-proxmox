@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
-"""Open or close host emergency port 8006/tcp via NS8 node:fwadm when emergency_port_enabled changes."""
+"""Open or close host emergency port 8006/tcp via NS8 node:fwadm and reload Podman container network."""
 
 from __future__ import annotations
 
 import json
 import os
+import pathlib
 import sys
 
 import agent
 import agent.tasks
+
+_BIN_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "bin")
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
+
+import pve_api  # noqa: E402
 
 
 def _read_stdin_json() -> dict:
@@ -60,6 +67,9 @@ def main() -> None:
                 "service": service_name,
             },
         )
+
+    # Restore rootful Podman DNAT/FORWARD rules after fwadm's `firewall-cmd --reload`
+    pve_api.reload_container_network(module_id)
 
 
 if __name__ == "__main__":

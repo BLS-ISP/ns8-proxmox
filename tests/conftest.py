@@ -32,6 +32,8 @@ import subprocess
 import sys
 import time
 import types
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Callable
@@ -410,7 +412,11 @@ class NS8MockHarness:
         self.task_calls: list[dict[str, Any]] = []
         self.task_handlers: dict[tuple[str, str], Callable[[dict[str, Any]], dict[str, Any]]] = {}
         self.traefik_agent_id: str = "module/traefik1"
+        self.traefik_providers: list[dict[str, Any]] = [
+            {"module_id": "traefik1", "node": "1", "module_seq": 1, "transport": "http", "ui_name": ""},
+        ]
         self.traefik_routes: dict[str, dict[str, Any]] = {}
+        self.traefik_routes_by_agent: dict[tuple[str, str], dict[str, Any]] = {}
         self.bound_user_domains: list[str] = []
         self.redis = MockRedis()
 
@@ -535,6 +541,8 @@ class NS8MockHarness:
         # PVE virtual container state
         self.pve_container_running: bool = True
         self.pve_service_active: bool = True
+        self.pve_https_reachable: bool = True
+        self.podman_network_reloads: list[list[str]] = []
         self.pve_backup_jobs: list[dict[str, Any]] = []
         self.pve_domains: list[dict[str, Any]] = [
             {"realm": "pam", "type": "pam", "comment": "Linux PAM standard authentication"},
@@ -1027,7 +1035,7 @@ class NS8MockHarness:
             sortby: str = "node_proximity",
         ) -> list[dict[str, Any]]:
             if "traefik" in service:
-                return [{"module_id": "traefik1", "node": str(os.environ.get("NODE_ID", "1"))}]
+                return [dict(p) for p in harness.traefik_providers]
             return []
 
         def get_smarthost_settings(rdb: Any) -> dict[str, Any]:
@@ -1190,6 +1198,7 @@ class NS8MockHarness:
             if action == "set-route" and isinstance(data, dict):
                 inst = data.get("instance", os.environ.get("MODULE_ID", "proxmox1"))
                 harness.traefik_routes[inst] = dict(data)
+                harness.traefik_routes_by_agent[(agent_id, inst)] = dict(data)
                 return {"output": "", "error": "", "exit_code": 0}
             if action == "get-route" and isinstance(data, dict):
                 inst = data.get("instance", os.environ.get("MODULE_ID", "proxmox1"))
@@ -1197,6 +1206,7 @@ class NS8MockHarness:
             if action == "delete-route" and isinstance(data, dict):
                 inst = data.get("instance", os.environ.get("MODULE_ID", "proxmox1"))
                 harness.traefik_routes.pop(inst, None)
+                harness.traefik_routes_by_agent.pop((agent_id, inst), None)
                 return {"output": "", "error": "", "exit_code": 0}
             if action in ("add-public-service", "remove-public-service"):
                 harness.firewall_calls.append([action, json.dumps(data or {})])
@@ -1570,6 +1580,7 @@ class NS8MockHarness:
             "apt": self._handle_pkg_mgr,
             "rpm": self._handle_pkg_query,
             "dpkg": self._handle_pkg_query,
+            "curl": self._handle_curl,
             "which": self._handle_which,
         }
 
@@ -1657,6 +1668,10 @@ class NS8MockHarness:
                     return self._handle_pvesm(inner)
             return (0, "", "") if self.pve_container_running else (125, "", "Error: container not running\n")
         if sub == "network":
+            if "reload" in cmd:
+                self.podman_network_reloads.append(list(cmd))
+                self.events.append(("podman.network.reload", list(cmd)))
+                return 0, f"{os.environ.get('MODULE_ID', 'proxmox1')}-pve\n", ""
             if "inspect" in cmd:
                 return (
                     0,
@@ -1670,6 +1685,10 @@ class NS8MockHarness:
             if "-f" in cmd or "--format" in cmd:
                 fmt_idx = cmd.index("-f") if "-f" in cmd else cmd.index("--format")
                 fmt_str = cmd[fmt_idx + 1] if fmt_idx + 1 < len(cmd) else ""
+                if "IPAddress" in fmt_str and "Prefix" in fmt_str:
+                    return 0, "10.88.0.2/16\n", ""
+                if "IPAddress" in fmt_str:
+                    return 0, "10.88.0.2\n", ""
                 if "Gateway" in fmt_str:
                     return 0, "10.88.0.1\n", ""
                 if "Pid" in fmt_str:
@@ -1681,7 +1700,18 @@ class NS8MockHarness:
                     [
                         {
                             "State": {"Running": True, "Status": "running", "Pid": 4242},
-                            "NetworkSettings": {"Gateway": "10.88.0.1"},
+                            "NetworkSettings": {
+                                "Gateway": "10.88.0.1",
+                                "IPAddress": "10.88.0.2",
+                                "IPPrefixLen": 16,
+                                "Networks": {
+                                    "podman": {
+                                        "Gateway": "10.88.0.1",
+                                        "IPAddress": "10.88.0.2",
+                                        "IPPrefixLen": 16,
+                                    }
+                                },
+                            },
                         }
                     ]
                 ),
@@ -1756,9 +1786,26 @@ class NS8MockHarness:
                             return 0, json.dumps(dom), ""
                     return 2, "", f"realm '{realm_in_path}' does not exist\n"
                 return 0, json.dumps(self.pve_domains), ""
-            if verb in ("create", "set"):
+            if verb == "create":
                 realm = realm_in_path or opts.get("realm", "ns8")
+                if opts.get("type") == "ldap":
+                    if "domain" in opts:
+                        return 2, "", "400 Parameter verification failed.\ndomain: property is not defined in schema\n"
+                    if not opts.get("base_dn") or not opts.get("user_attr"):
+                        return 2, "", "400 Parameter verification failed.\nbase_dn/user_attr: property is missing\n"
                 entry = {"realm": realm, **opts}
+                self.pve_domains = [d for d in self.pve_domains if d.get("realm") != realm]
+                self.pve_domains.append(entry)
+                return 0, json.dumps(entry), ""
+            if verb == "set":
+                # Real Proxmox VE rejects mutating 'type' via pvesh set /access/domains/<realm>!
+                if "type" in opts:
+                    return 2, "", "400 Parameter verification failed.\ntype: property is not defined in schema\n"
+                realm = realm_in_path or opts.get("realm", "ns8")
+                prev = next((d for d in self.pve_domains if d.get("realm") == realm), {"realm": realm})
+                if prev.get("type") == "ldap" and "domain" in opts:
+                    return 2, "", "400 Parameter verification failed.\ndomain: property is not defined in schema\n"
+                entry = {**prev, **opts, "realm": realm}
                 self.pve_domains = [d for d in self.pve_domains if d.get("realm") != realm]
                 self.pve_domains.append(entry)
                 return 0, json.dumps(entry), ""
@@ -2278,6 +2325,11 @@ class NS8MockHarness:
             return (0, "zfs installed\n", "") if self.zfs_installed else (1, "", "package zfs is not installed\n")
         return 0, "installed\n", ""
 
+    def _handle_curl(self, cmd: list[str]) -> tuple[int, str, str]:
+        if not self.pve_container_running or not self.pve_https_reachable:
+            return 28, "", "curl: (28) Operation timed out\n"
+        return 0, json.dumps({"data": {"version": "9.3.1", "release": "9.3"}}), ""
+
     def _handle_which(self, cmd: list[str]) -> tuple[int, str, str]:
         name = cmd[-1] if len(cmd) > 1 else ""
         if name in self.available_binaries:
@@ -2355,6 +2407,36 @@ class NS8MockHarness:
         self.monkeypatch.setattr(subprocess, "call", fake_call)
         self.monkeypatch.setattr(subprocess, "Popen", FakePopen)
         self.monkeypatch.setattr(time, "sleep", lambda secs: harness.sleep_calls.append(float(secs)))
+
+        orig_urlopen = urllib.request.urlopen
+
+        class _MockHttpResp:
+            status = 200
+
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def getcode(self) -> int:
+                return 200
+
+            def __enter__(self) -> "_MockHttpResp":
+                return self
+
+            def __exit__(self, *exc: Any) -> None:
+                pass
+
+        def fake_urlopen(url: Any, *args: Any, **kwargs: Any) -> Any:
+            target_url = url.full_url if hasattr(url, "full_url") else str(url)
+            if any(host in target_url for host in ("127.0.0.1", "10.5.4.", "10.254.239.")):
+                if not harness.pve_container_running or not harness.pve_https_reachable:
+                    raise urllib.error.URLError("Connection timed out")
+                return _MockHttpResp(json.dumps({"data": {"version": "9.3.1", "release": "9.3"}}).encode("utf-8"))
+            return orig_urlopen(url, *args, **kwargs)
+
+        self.monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
         orig_which = shutil.which
 

@@ -126,6 +126,12 @@
     "fqdn_placeholder": "pve.example.org",
     "fqdn_helper": "Dedicated DNS record pointing to this NS8 node (e.g. pve.company.lan).",
     "invalid_fqdn": "Enter a valid fully qualified domain name (e.g. pve.example.org)",
+    "traefik_instance_label": "Traefik Ingress Instance (optional)",
+    "traefik_instance_placeholder": "Select Traefik ingress node",
+    "traefik_instance_helper": "Defaults to this node's local Traefik. On multi-node clusters where only Node 1 (traefik1) has a public IP for ports 80/443 and Let's Encrypt, select Node 1's Traefik to route securely over NS8 WireGuard (wg0).",
+    "traefik_instance_auto_local": "Automatic — Local Node Traefik (default)",
+    "traefik_instance_local_option": "{instance} (Node {node} — local)",
+    "traefik_instance_remote_wg_option": "{instance} (Node {node} — via NS8 WireGuard wg0)",
     "lets_encrypt_label": "Request Let's Encrypt TLS certificate",
     "lets_encrypt_tooltip": "Requires public DNS resolution and port 80 reachability for ACME HTTP-01 validation.",
     "http2https_label": "Redirect HTTP to HTTPS",
@@ -192,7 +198,8 @@
     "validation_fqdn_required": "Please enter a valid fully qualified domain name (FQDN) for Proxmox VE.",
     "validation_domain_required": "Please select an NS8 user domain to synchronize.",
     "validation_domain_not_found": "The selected NS8 user domain was not found in the cluster directory.",
-    "validation_invalid_pve_role": "Invalid Proxmox role. Choose Administrator, PVEAdmin, PVEVMAdmin, PVEVMUser, or PVEAuditor."
+    "validation_invalid_pve_role": "Invalid Proxmox role. Choose Administrator, PVEAdmin, PVEVMAdmin, PVEVMUser, or PVEAuditor.",
+    "validation_invalid_traefik_instance": "The selected Traefik ingress instance was not found in the NS8 cluster."
   },
   "networking": {
     "title": "VM Networking",

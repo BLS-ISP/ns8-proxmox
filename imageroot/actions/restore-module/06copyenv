@@ -10,10 +10,17 @@ import sys
 
 import agent
 
+_BIN_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "bin")
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
+
+import pve_api  # noqa: E402
+
 PORTABLE_ENV_KEYS = (
     "FQDN",
     "PVE_FQDN",
     "TRAEFIK_HOST",
+    "TRAEFIK_INSTANCE",
     "LETS_ENCRYPT",
     "TRAEFIK_LETS_ENCRYPT",
     "HTTP2HTTPS",
@@ -73,13 +80,22 @@ def main() -> None:
         if key in prev_env:
             agent.set_env(key, prev_env[key])
 
-    # Always recompute node-deterministic overlay IP, hostname, and storage path for target NODE_ID/MODULE_ID
     module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
     node_id = _parse_node_id(os.environ.get("NODE_ID", "1"))
+    tcp_port = os.environ.get("TCP_PORT", "20001").strip() or "20001"
+
+    rdb = None
+    try:
+        rdb = agent.redis_connect()
+    except Exception:
+        pass
+    wg_ip = pve_api.detect_node_wg_ip(node_id, rdb=rdb)
 
     agent.set_env("PVE_NODE_IP", f"10.254.239.{node_id}")
     agent.set_env("PVE_HOSTNAME", f"pve-node{node_id}")
     agent.set_env("VM_STORAGE_PATH", f"/var/lib/nethserver/{module_id}/vz")
+    agent.set_env("WG_IP", wg_ip)
+    agent.set_env("WG_PORT_ARGS", f"-p {wg_ip}:{tcp_port}:8006" if wg_ip else "")
 
     emergency_enabled = str(prev_env.get("EMERGENCY_PORT_ENABLED", "False")).strip().lower() in (
         "1",

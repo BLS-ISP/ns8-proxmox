@@ -27,15 +27,24 @@ def main() -> None:
     except OSError:
         pass
 
-    # 2. Remove Traefik route
-    traefik_id = agent.resolve_agent_id("traefik@node") or "traefik@node"
-    agent.tasks.run(
-        agent_id=traefik_id,
-        action="delete-route",
-        data={"instance": module_id},
-    )
+    # 2. Remove Traefik route on both local and any configured remote Traefik instance
+    local_traefik_id = agent.resolve_agent_id("traefik@node") or "traefik@node"
+    configured_inst = (os.environ.get("TRAEFIK_INSTANCE") or "").strip().removeprefix("module/")
+    traefik_targets = [local_traefik_id]
+    if configured_inst and f"module/{configured_inst}" not in traefik_targets:
+        traefik_targets.append(f"module/{configured_inst}")
 
-    # 3. Remove emergency firewall service and any ldapproxy rich rule
+    for tid in traefik_targets:
+        try:
+            agent.tasks.run(
+                agent_id=tid,
+                action="delete-route",
+                data={"instance": module_id},
+            )
+        except Exception:
+            pass
+
+    # 3. Remove emergency firewall service and any ldapproxy rich rules
     node_agent_id = agent.resolve_agent_id("node") or f"node/{node_id}"
     agent.tasks.run(
         agent_id=node_agent_id,
@@ -43,28 +52,33 @@ def main() -> None:
         data={"service": f"{module_id}-pve-emergency"},
     )
 
-    prev_rich_rule = (os.environ.get("LDAPPROXY_RICH_RULE") or "").strip()
-    if prev_rich_rule:
+    prev_rules = [
+        r.strip()
+        for r in (os.environ.get("LDAPPROXY_RICH_RULE") or "").split(";")
+        if r.strip()
+    ]
+    if prev_rules:
         try:
-            agent.remove_rich_rules([prev_rich_rule])
+            agent.remove_rich_rules(prev_rules)
         except Exception:
             pass
-        for zone_args in ([], ["--zone=podman"]):
-            try:
-                subprocess.run(
-                    ["firewall-cmd", *zone_args, f"--remove-rich-rule={prev_rich_rule}"],
-                    stdout=sys.stderr,
-                    stderr=sys.stderr,
-                    check=False,
-                )
-                subprocess.run(
-                    ["firewall-cmd", "--permanent", *zone_args, f"--remove-rich-rule={prev_rich_rule}"],
-                    stdout=sys.stderr,
-                    stderr=sys.stderr,
-                    check=False,
-                )
-            except OSError:
-                pass
+        for prev_rule in prev_rules:
+            for zone_args in ([], ["--zone=podman"]):
+                try:
+                    subprocess.run(
+                        ["firewall-cmd", *zone_args, f"--remove-rich-rule={prev_rule}"],
+                        stdout=sys.stderr,
+                        stderr=sys.stderr,
+                        check=False,
+                    )
+                    subprocess.run(
+                        ["firewall-cmd", "--permanent", *zone_args, f"--remove-rich-rule={prev_rule}"],
+                        stdout=sys.stderr,
+                        stderr=sys.stderr,
+                        check=False,
+                    )
+                except OSError:
+                    pass
 
     agent.bind_user_domains([])
 

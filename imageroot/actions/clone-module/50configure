@@ -11,6 +11,12 @@ import sys
 
 import agent
 
+_BIN_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "bin")
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
+
+import pve_api  # noqa: E402
+
 
 def _parse_node_id(raw: str | None) -> int:
     try:
@@ -23,15 +29,26 @@ def _parse_node_id(raw: str | None) -> int:
 def main() -> None:
     module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
     node_id = _parse_node_id(os.environ.get("NODE_ID", "1"))
+    tcp_port = os.environ.get("TCP_PORT", "20001").strip() or "20001"
     vm_storage_path = f"/var/lib/nethserver/{module_id}/vz"
+
+    rdb = None
+    try:
+        rdb = agent.redis_connect()
+    except Exception:
+        pass
+    wg_ip = pve_api.detect_node_wg_ip(node_id, rdb=rdb)
 
     # Cloned instances start with deterministic node identity and cleared FQDN to avoid route collision
     agent.set_env("PVE_NODE_IP", f"10.254.239.{node_id}")
     agent.set_env("PVE_HOSTNAME", f"pve-node{node_id}")
     agent.set_env("VM_STORAGE_PATH", vm_storage_path)
+    agent.set_env("WG_IP", wg_ip)
+    agent.set_env("WG_PORT_ARGS", f"-p {wg_ip}:{tcp_port}:8006" if wg_ip else "")
     agent.set_env("FQDN", "")
     agent.set_env("PVE_FQDN", "")
     agent.set_env("TRAEFIK_HOST", "")
+    agent.set_env("TRAEFIK_INSTANCE", "")
     agent.set_env("EMERGENCY_PORT_ENABLED", "False")
     agent.set_env("EMERGENCY_PORT_ARGS", "")
     agent.set_env("KVM_DEVICE_ARGS", "--device=/dev/kvm" if os.path.exists("/dev/kvm") else "")

@@ -45,7 +45,7 @@ Provide a 1-click installable, privileged (`org.nethserver.rootfull="1"`) NethSe
   - `--pull=missing` (**never** `--pull=always`, preventing systemd `TimeoutStartSec` failures; image updates run in `imageroot/update-module.d/20pull_images`)
   - `--hostname=${PVE_HOSTNAME}`, `-e PVE_NODE_IP=${PVE_NODE_IP}`, `-e PVE_HOSTNAME=${PVE_HOSTNAME}`
   - `--device=/dev/fuse`, `--device=/dev/net/tun`, conditional `/dev/kvm` and `/dev/vhost-net`, plus `${ZFS_DEVICE_ARGS}` (`--device=/dev/zfs` when Host-ZFS passthrough is enabled)
-  - Strict localhost Traefik backend binding `-p 127.0.0.1:${TCP_PORT}:8006` plus conditional `${EMERGENCY_PORT_ARGS}` (`-p 8006:8006` when `emergency_port_enabled` is true)
+  - Strict localhost Traefik backend binding `-p 127.0.0.1:${TCP_PORT}:8006`, WireGuard cluster ingress binding `WG_PORT_ARGS` (`-p ${WG_IP}:${TCP_PORT}:8006` so a remote NS8 node's public Traefik instance can proxy over `wg0`), plus conditional `${EMERGENCY_PORT_ARGS}` (`-p 8006:8006` when `emergency_port_enabled` is true)
   - Persistent volumes for `/var/lib/pve-cluster` and `${VM_STORAGE_PATH}:/var/lib/vz`
 
 ---
@@ -73,14 +73,15 @@ Provide a 1-click installable, privileged (`org.nethserver.rootfull="1"`) NethSe
     "lets_encrypt": true,
     "http2https": true,
     "emergency_port_enabled": false,
-    "root_password": ""
+    "root_password": "",
+    "traefik_instance": ""
   }
   ```
 - **Steps:**
   - `01hostname-validation`: Checks `agent.http_route_in_use(domain=fqdn)` when `fqdn` changes; on collision calls `agent.set_status("validation-failed")`, prints validation error JSON, and exits with code `2`.
-  - `20configure`: Persists module environment variables (`ROOT_PASSWORD_SET=True` when a non-empty `root_password` is supplied; cleartext password is **never** written to `environment`) and calls `agent.dump_env()`.
-  - `30traefik`: Calls `traefik@node` `set-route` with `url: "https://127.0.0.1:${TCP_PORT}"` and `skip_cert_verify: true` (enabling HTTPS + WSS WebSockets for noVNC/xterm.js).
-  - `40firewall`: Opens or closes host TCP port `8006/tcp` via NS8 `node:fwadm` (`add-public-service` / `remove-public-service`) matching `emergency_port_enabled`.
+  - `20configure`: Persists module environment variables (`WG_PORT_ARGS`, `TRAEFIK_INSTANCE`, and `ROOT_PASSWORD_SET=True` when a non-empty `root_password` is supplied; cleartext password is **never** written to `environment`) and calls `agent.dump_env()`.
+  - `30traefik`: Calls the selected `traefik_instance` (`traefik@node` by default, or a peer node's `traefik` via `traefik@any:routeadm` pointing to `https://${WG_IP}:${TCP_PORT}` over `wg0`) `set-route` with `skip_cert_verify: true` (enabling HTTPS + WSS WebSockets for noVNC/xterm.js).
+  - `40firewall`: Opens or closes host TCP port `8006/tcp` via NS8 `node:fwadm` (`add-public-service` / `remove-public-service`) matching `emergency_port_enabled`, followed immediately by `podman network reload` so `firewall-cmd --reload` never drops Podman port-forwarding chains.
   - `80start_services`: Restarts `proxmox-ve.service`, waits for `/etc/pve/.version` readiness, and applies `chpasswd` inside `${MODULE_ID}-pve` if `root_password` was provided.
 
 ### 4.3 `get-configuration`
@@ -122,6 +123,6 @@ Provide a 1-click installable, privileged (`org.nethserver.rootfull="1"`) NethSe
   - `org.nethserver.rootfull="1"`
   - `org.nethserver.max-per-node="1"`
   - `org.nethserver.tcp-ports-demand="1"`
-  - `org.nethserver.authorizations="traefik@node:routeadm node:fwadm cluster:accountconsumer"`
+  - `org.nethserver.authorizations="traefik@any:routeadm node:fwadm cluster:accountconsumer"`
   - `org.nethserver.images="ghcr.io/bls-isp/proxmox-ve:latest"`
 - **Live-Boot CI Smoke Gate:** Before publishing OCI images to GHCR, `.github/workflows/build-images.yml` boots `proxmox-ve` in rootful Podman (`--privileged --systemd=always --device=/dev/fuse --device=/dev/net/tun`) and asserts `mountpoint -q /etc/pve`, `test -f /etc/pve/.version`, `pvesh get /version` (`startswith("9.")`), `pvesh create /access/domains` + `Administrator` ACL, `POST /api2/json/access/ticket`, container restart persistence (`podman restart`), and HTTP 200 on `https://127.0.0.1:8006/`.

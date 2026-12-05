@@ -126,6 +126,12 @@
     "fqdn_placeholder": "pve.beispiel.de",
     "fqdn_helper": "Eigener DNS-Eintrag, der auf diesen NS8-Node zeigt (z. B. pve.firma.lan).",
     "invalid_fqdn": "Bitte geben Sie einen gültigen vollqualifizierten Domainnamen ein (z. B. pve.beispiel.de)",
+    "traefik_instance_label": "Traefik-Ingress-Instanz (optional)",
+    "traefik_instance_placeholder": "Traefik-Ingress-Node auswählen",
+    "traefik_instance_helper": "Standardmäßig wird der lokale Traefik dieses Nodes verwendet. Wenn in einem Multi-Node-Cluster nur Node 1 (traefik1) eine öffentliche IP für Port 80/443 und Let's Encrypt besitzt, wählen Sie den Traefik von Node 1 für sicheres Routing über NS8-WireGuard (wg0).",
+    "traefik_instance_auto_local": "Automatisch — Lokaler Node-Traefik (Standard)",
+    "traefik_instance_local_option": "{instance} (Node {node} — lokal)",
+    "traefik_instance_remote_wg_option": "{instance} (Node {node} — über NS8-WireGuard wg0)",
     "lets_encrypt_label": "Let's-Encrypt-TLS-Zertifikat anfordern",
     "lets_encrypt_tooltip": "Erfordert öffentliche DNS-Auflösung und Erreichbarkeit auf Port 80 für die ACME-HTTP-01-Validierung.",
     "http2https_label": "HTTP automatisch auf HTTPS umleiten",
@@ -192,7 +198,8 @@
     "validation_fqdn_required": "Bitte geben Sie einen gültigen vollqualifizierten Domainnamen (FQDN) für Proxmox VE ein.",
     "validation_domain_required": "Bitte wählen Sie eine NS8-Benutzerdomäne für die Synchronisation aus.",
     "validation_domain_not_found": "Die gewählte NS8-Benutzerdomäne wurde im Cluster-Verzeichnis nicht gefunden.",
-    "validation_invalid_pve_role": "Ungültige Proxmox-Rolle. Wählen Sie Administrator, PVEAdmin, PVEVMAdmin, PVEVMUser oder PVEAuditor."
+    "validation_invalid_pve_role": "Ungültige Proxmox-Rolle. Wählen Sie Administrator, PVEAdmin, PVEVMAdmin, PVEVMUser oder PVEAuditor.",
+    "validation_invalid_traefik_instance": "Die ausgewählte Traefik-Ingress-Instanz wurde im NS8-Cluster nicht gefunden."
   },
   "networking": {
     "title": "VM-Netzwerk",

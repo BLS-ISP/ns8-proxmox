@@ -5,9 +5,16 @@ from __future__ import annotations
 
 import json
 import os
+import pathlib
 import sys
 
 import agent
+
+_BIN_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "bin")
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
+
+import pve_api  # noqa: E402
 
 
 def _read_stdin_json() -> dict:
@@ -20,15 +27,32 @@ def _read_stdin_json() -> dict:
 
 def main() -> None:
     data = _read_stdin_json()
+    node_id = os.environ.get("NODE_ID", "1").strip() or "1"
+    tcp_port = os.environ.get("TCP_PORT", "20001").strip() or "20001"
+
     fqdn = str(data.get("fqdn") or "").strip()
     lets_encrypt = bool(data.get("lets_encrypt", False))
     http2https = bool(data.get("http2https", True))
     emergency_port_enabled = bool(data.get("emergency_port_enabled", False))
     root_password = str(data.get("root_password") or "")
 
+    prev_traefik_instance = os.environ.get("TRAEFIK_INSTANCE", "").strip()
+    if "traefik_instance" in data:
+        traefik_instance = str(data.get("traefik_instance") or "").strip().removeprefix("module/")
+    else:
+        traefik_instance = prev_traefik_instance
+
     prev_emergency = os.environ.get("EMERGENCY_PORT_ENABLED", "False")
     prev_root_pw_set = os.environ.get("ROOT_PASSWORD_SET", "False")
     root_pw_configured = bool(root_password) or prev_root_pw_set.strip().lower() in ("1", "true", "yes", "on")
+
+    rdb = None
+    try:
+        rdb = agent.redis_connect()
+    except Exception:
+        pass
+    wg_ip = pve_api.detect_node_wg_ip(node_id, rdb=rdb)
+    wg_port_args = f"-p {wg_ip}:{tcp_port}:8006" if wg_ip else ""
 
     kvm_device_args = "--device=/dev/kvm" if os.path.exists("/dev/kvm") else ""
     vhost_net_args = "--device=/dev/vhost-net" if os.path.exists("/dev/vhost-net") else ""
@@ -38,6 +62,10 @@ def main() -> None:
     agent.set_env("FQDN", fqdn)
     agent.set_env("PVE_FQDN", fqdn)
     agent.set_env("TRAEFIK_HOST", fqdn)
+    agent.set_env("PREV_TRAEFIK_INSTANCE", prev_traefik_instance)
+    agent.set_env("TRAEFIK_INSTANCE", traefik_instance)
+    agent.set_env("WG_IP", wg_ip)
+    agent.set_env("WG_PORT_ARGS", wg_port_args)
     agent.set_env("LETS_ENCRYPT", "True" if lets_encrypt else "False")
     agent.set_env("TRAEFIK_LETS_ENCRYPT", "True" if lets_encrypt else "False")
     agent.set_env("HTTP2HTTPS", "True" if http2https else "False")

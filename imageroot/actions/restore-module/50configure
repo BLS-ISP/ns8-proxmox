@@ -12,6 +12,12 @@ import sys
 import agent
 import agent.tasks
 
+_BIN_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "bin")
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
+
+import pve_api  # noqa: E402
+
 
 def _env_bool(*keys: str, default: bool = False) -> bool:
     for key in keys:
@@ -34,7 +40,6 @@ def main() -> None:
     except OSError:
         pass
 
-    # Restore Proxmox config.db and API token from Restic dump directory if present
     dump_dir = pathlib.Path(os.environ.get("AGENT_STATE_DIR", ".")).resolve() / "pve-config-dump"
     if dump_dir.is_dir():
         dumped_db = dump_dir / "config.db"
@@ -94,19 +99,34 @@ def main() -> None:
     ).strip()
 
     if fqdn:
-        traefik_id = agent.resolve_agent_id("traefik@node") or "traefik@node"
-        agent.tasks.run(
-            agent_id=traefik_id,
-            action="set-route",
-            data={
-                "instance": module_id,
-                "url": f"https://127.0.0.1:{tcp_port}",
-                "host": fqdn,
-                "lets_encrypt": _env_bool("LETS_ENCRYPT", "TRAEFIK_LETS_ENCRYPT", default=False),
-                "http2https": _env_bool("HTTP2HTTPS", "TRAEFIK_HTTP2HTTPS", default=True),
-                "skip_cert_verify": True,
-            },
-        )
+        local_traefik_id = agent.resolve_agent_id("traefik@node") or "traefik@node"
+        local_instance = local_traefik_id.removeprefix("module/")
+        requested_instance = (os.environ.get("TRAEFIK_INSTANCE") or "").strip().removeprefix("module/")
+        wg_ip = (os.environ.get("WG_IP") or "").strip()
+
+        if requested_instance and requested_instance != local_instance and wg_ip:
+            target_traefik_id = f"module/{requested_instance}"
+            backend_url = f"https://{wg_ip}:{tcp_port}"
+        else:
+            target_traefik_id = local_traefik_id
+            backend_url = f"https://127.0.0.1:{tcp_port}"
+
+        route_data = {
+            "instance": module_id,
+            "url": backend_url,
+            "host": fqdn,
+            "lets_encrypt": _env_bool("LETS_ENCRYPT", "TRAEFIK_LETS_ENCRYPT", default=False),
+            "http2https": _env_bool("HTTP2HTTPS", "TRAEFIK_HTTP2HTTPS", default=True),
+            "skip_cert_verify": True,
+        }
+        try:
+            res = agent.tasks.run(agent_id=target_traefik_id, action="set-route", data=route_data)
+        except Exception:
+            res = {"exit_code": 403}
+
+        if target_traefik_id != local_traefik_id and isinstance(res, dict) and res.get("exit_code", 0) != 0:
+            route_data["url"] = f"https://127.0.0.1:{tcp_port}"
+            agent.tasks.run(agent_id=local_traefik_id, action="set-route", data=route_data)
 
     node_agent_id = agent.resolve_agent_id("node") or f"node/{node_id}"
     service_name = f"{module_id}-pve-emergency"

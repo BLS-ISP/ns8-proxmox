@@ -56,7 +56,7 @@ add-module ghcr.io/bls-isp/proxmox:latest 1
 ```
 
 Nach der Installation in der NS8-Cockpit-UI unter **Proxmox VE -> Einstellungen**:
-1. **FQDN** vergeben (z. B. `pve.firma.lan` oder mit Let's Encrypt) — Traefik richtet automatisch HTTPS inklusive WebSocket-Durchleitung für **noVNC** und **xterm.js** ein.
+1. **FQDN & Traefik-Instanz** vergeben (z. B. `pve.firma.lan` mit Let's Encrypt; bei Multi-Node-Clustern mit nur einer öffentlichen WAN-IP auf Node 1 kann direkt `traefik1` über das `wg0`-VPN ausgewählt werden) — Traefik richtet automatisch HTTPS inklusive WebSocket-Durchleitung für **noVNC** und **xterm.js** ein.
 2. Optional den lokalen **Notfall-Port `8006/tcp`** aktivieren, um Proxmox auch bei Wartungsarbeiten an Traefik direkt per `https://<HOST-IP>:8006` zu erreichen.
 
 ### 5. Die 5 Infrastruktur-Säulen im Detail
@@ -67,7 +67,7 @@ Jeder NS8-Node erhält automatisch die feste Overlay-IP `10.254.239.<NODE_ID>` u
 #### B. NS8-Benutzerdomänen (Samba AD / OpenLDAP) mit Live-Verzeichnissuche & Rollenwahl
 Unter **Einstellungen** lässt sich eine vorhandene NS8-Benutzerdomäne per 1-Klick als Authentifizierungs-Realm in Proxmox einbinden (`sync-user-domain`):
 - **Live-Benutzer- & Gruppensuche (`list-domain-principals`):** Durchsucht NS8 Samba AD / OpenLDAP in Echtzeit nach Benutzernamen, Anzeigenamen, E-Mail-Adressen und Gruppenbeschreibungen mit komfortabler Multi-Select-Chip-Auswahl.
-- **Proxmox-Rollenwahl (`pve_role`):** Weist ausgewählten Benutzern und Gruppen (inkl. automatischer Auflösung von AD-Gruppen wie `"Domain Admins"`) wahlweise `Administrator` (Standard), `PVEAdmin`, `PVEVMAdmin`, `PVEVMUser` oder `PVEAuditor` auf `/` zu und schaltet die Host-Firewall für `ns8-ldapproxy` automatisch frei.
+- **Proxmox-Rollenwahl (`pve_role`) & UPN-unabhängiges Search-then-Bind:** Nutzt DN-Auflösung über `sAMAccountName`/`uid`, weist ausgewählten Benutzern und Gruppen (inkl. automatischer Auflösung von AD-Gruppen wie `"Domain Admins"`) wahlweise `Administrator` (Standard), `PVEAdmin`, `PVEVMAdmin`, `PVEVMUser` oder `PVEAuditor` auf `/` zu und lädt Podman-Portregeln nach Firewall-Änderungen unterbrechungsfrei nach (`podman network reload`).
 - Optional kann zusätzlich ein Notfall-Passwort für den lokalen `root@pam`-Zugang gesetzt werden.
 
 #### C. Zweistufiges VM-Netzwerk mit 60-Sekunden-Auto-Rollback

@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "configure-module input",
-  "description": "Configure Proxmox VE Traefik HTTPS ingress, TLS options, emergency port 8006, and optional root@pam password",
+  "description": "Configure Proxmox VE Traefik HTTPS ingress (local or remote wg0 node), TLS options, emergency port 8006, and optional root@pam password",
   "type": "object",
   "required": [
     "fqdn",
@@ -36,6 +36,12 @@
       "type": "string",
       "title": "Emergency root@pam password",
       "description": "Optional password to set for root@pam inside the Proxmox VE container (leave empty to keep unchanged)",
+      "default": ""
+    },
+    "traefik_instance": {
+      "type": "string",
+      "title": "Traefik ingress instance",
+      "description": "Optional NS8 Traefik module ID (e.g. traefik1 on public ingress node; empty uses local traefik@node)",
       "default": ""
     }
   },

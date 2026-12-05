@@ -52,6 +52,22 @@
               ref="fqdn"
             />
 
+            <div class="traefik-instance-block mg-bottom-md">
+              <NsComboBox
+                v-model="selectedTraefikInstance"
+                :title="$t('settings.traefik_instance_label')"
+                :label="$t('settings.traefik_instance_placeholder')"
+                :invalid-message="error.traefik_instance"
+                :auto-filter="false"
+                :auto-highlight="true"
+                :options="traefikInstanceOptions"
+                :disabled="loading.configureModule"
+              />
+              <div class="bx--form__helper-text traefik-helper-note">
+                {{ $t("settings.traefik_instance_helper") }}
+              </div>
+            </div>
+
             <NsToggle
               v-model="isLetsEncryptEnabled"
               :label="$t('settings.lets_encrypt_label')"
@@ -388,6 +404,8 @@ export default {
       Connect20,
       Renew20,
       fqdn: "",
+      selectedTraefikInstance: "",
+      availableTraefikInstances: [],
       isLetsEncryptEnabled: false,
       isHttpToHttpsEnabled: true,
       isEmergencyPortEnabled: false,
@@ -418,6 +436,7 @@ export default {
       },
       error: {
         fqdn: "",
+        traefik_instance: "",
         root_password: "",
         domain: "",
         pve_role: "",
@@ -433,6 +452,29 @@ export default {
     ...mapState(["instanceName", "core"]),
     isLoadingDirectory() {
       return this.loading.listDomainUsers || this.loading.listDomainGroups;
+    },
+    traefikInstanceOptions() {
+      const baseOption = {
+        name: "local-default",
+        label: this.$t("settings.traefik_instance_auto_local"),
+        value: "",
+      };
+      const dynamicOptions = (this.availableTraefikInstances || [])
+        .filter((item) => item && item.instance)
+        .map((item) => ({
+          name: item.instance,
+          label: item.is_local
+            ? this.$t("settings.traefik_instance_local_option", {
+                instance: item.instance,
+                node: item.node_id,
+              })
+            : this.$t("settings.traefik_instance_remote_wg_option", {
+                instance: item.instance,
+                node: item.node_id,
+              }),
+          value: item.instance,
+        }));
+      return [baseOption, ...dynamicOptions];
     },
     filteredDirectoryUsers() {
       const q = (this.userSearchFilter || "").trim().toLowerCase();
@@ -611,6 +653,13 @@ export default {
     getConfigurationCompleted(taskContext, taskResult) {
       const cfg = taskResult.output || {};
       this.fqdn = cfg.fqdn || "";
+      this.selectedTraefikInstance =
+        typeof cfg.traefik_instance === "string" ? cfg.traefik_instance : "";
+      this.availableTraefikInstances = Array.isArray(
+        cfg.available_traefik_instances
+      )
+        ? cfg.available_traefik_instances
+        : [];
       this.isLetsEncryptEnabled = Boolean(cfg.lets_encrypt);
       this.isHttpToHttpsEnabled =
         typeof cfg.http2https === "boolean" ? cfg.http2https : true;
@@ -931,6 +980,7 @@ export default {
 
       const fqdnValue = this.fqdn;
       const rootPasswordValue = this.rootPassword || "";
+      const traefikInstanceValue = this.selectedTraefikInstance || "";
       const res = await to(
         this.createModuleTaskForApp(this.instanceName, {
           action: "configure-module",
@@ -940,6 +990,7 @@ export default {
             http2https: this.isHttpToHttpsEnabled,
             emergency_port_enabled: this.isEmergencyPortEnabled,
             root_password: rootPasswordValue,
+            traefik_instance: traefikInstanceValue,
           },
           extra: {
             title: this.$t("settings.instance_configuration", {
@@ -991,6 +1042,8 @@ export default {
             this.focusElement("fqdn");
             focusAlreadySet = true;
           }
+        } else if (param === "traefik_instance") {
+          this.error.traefik_instance = i18nError;
         } else if (param === "root_password") {
           this.error.root_password = i18nError;
         } else {
@@ -1147,5 +1200,9 @@ export default {
   display: flex;
   align-items: center;
   gap: 0.5rem;
+}
+
+.traefik-helper-note {
+  margin-top: -0.5rem;
 }
 </style>

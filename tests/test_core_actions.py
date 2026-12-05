@@ -715,3 +715,166 @@ def test_sync_user_domain_accepts_array_principals_and_custom_pve_role(ns8_harne
     assert cfg["pve_role"] == "PVEVMAdmin"
     assert cfg["admin_users_list"] == ["jdoe"]
     assert "Domain Admins" in cfg["admin_groups_list"] and "VmOperators" in cfg["admin_groups_list"]
+
+
+def test_podman_network_reload_runs_after_firewall_changes_and_recovers_unreachable_port(ns8_harness) -> None:
+    """v1.2.2: podman network reload must run after every fwadm/firewalld change to prevent 504 timeouts."""
+    import pve_api
+
+    ns8_harness.seed_env(
+        MODULE_ID="proxmox1",
+        NODE_ID="1",
+        TCP_PORT="20001",
+        PVE_NODE_IP="10.254.239.1",
+        PVE_HOSTNAME="pve-node1",
+    )
+
+    # 1. configure-module (40firewall) must reload podman network after firewall rule changes
+    ns8_harness.events.clear()
+    res_cfg = ns8_harness.run_action(
+        "configure-module",
+        input_data={
+            "fqdn": "pve.example.org",
+            "lets_encrypt": False,
+            "http2https": True,
+            "emergency_port_enabled": True,
+        },
+    )
+    assert res_cfg.exit_code == 0, f"configure-module failed: {res_cfg.stderr}"
+    fw_idx = max(
+        idx
+        for idx, (et, p) in enumerate(ns8_harness.events)
+        if et == "tasks.run" and isinstance(p, dict) and p.get("action") == "add-public-service"
+    )
+    reload_indices = [idx for idx, (et, _) in enumerate(ns8_harness.events) if et == "podman.network.reload"]
+    assert reload_indices and reload_indices[-1] > fw_idx, (
+        f"Expected podman network reload AFTER add-public-service in 40firewall, events={ns8_harness.events}"
+    )
+
+    # 2. sync-user-domain (20sync_realm) must reload podman network after add-rich-rules & remove-rich-rules
+    ns8_harness.events.clear()
+    ns8_harness.podman_network_reloads.clear()
+    res_sync = ns8_harness.run_action(
+        "sync-user-domain",
+        input_data={"domain": "ad.example.org", "enable": True, "default_realm": True, "admin_users": ["genera"]},
+    )
+    assert res_sync.exit_code == 0, f"sync-user-domain failed: {res_sync.stderr}"
+    rich_idx = max(
+        idx
+        for idx, (et, p) in enumerate(ns8_harness.events)
+        if et == "tasks.run" and isinstance(p, dict) and p.get("action") == "add-rich-rules"
+    )
+    sync_reloads = [idx for idx, (et, _) in enumerate(ns8_harness.events) if et == "podman.network.reload"]
+    assert sync_reloads and max(sync_reloads) > rich_idx, (
+        "Expected podman network reload IMMEDIATELY AFTER add-rich-rules in 20sync_realm!"
+    )
+
+    # 3. Fallback recovery: if https://127.0.0.1:${TCP_PORT}/api2/json/version stays unreachable, restart service
+    ns8_harness.pve_https_reachable = False
+    ns8_harness.systemctl_calls.clear()
+    pve_api.reload_container_network("proxmox1")
+    sys_cmds = [" ".join(c) for c in ns8_harness.systemctl_calls]
+    assert any("restart" in c and "proxmox-ve" in c for c in sys_cmds), (
+        f"Expected reload_container_network to restart proxmox-ve.service when HTTPS port remains unreachable: {sys_cmds}"
+    )
+
+
+def test_sync_user_domain_migrates_legacy_ad_realm_to_ldap_samaccountname(ns8_harness) -> None:
+    """v1.2.2: Samba AD realms must use PVE::Auth::LDAP (user_attr=sAMAccountName) and migrate existing type=ad realms."""
+    ns8_harness.seed_env(
+        MODULE_ID="proxmox1",
+        NODE_ID="1",
+        TCP_PORT="20001",
+        PVE_NODE_IP="10.254.239.1",
+        PVE_HOSTNAME="pve-node1",
+    )
+    # Seed legacy v1.2.1 'type: ad' realm in Proxmox /access/domains
+    ns8_harness.pve_domains.append(
+        {"realm": "ad.example.org", "type": "ad", "domain": "ad.example.org", "server1": "10.88.0.1"}
+    )
+
+    res = ns8_harness.run_action(
+        "sync-user-domain",
+        input_data={
+            "domain": "ad.example.org",
+            "enable": True,
+            "default_realm": True,
+            "admin_users": ["genera"],
+            "admin_groups": ["Domain Admins", "admins"],
+        },
+    )
+    assert res.exit_code == 0, f"AD->LDAP realm migration failed: {res.stderr}"
+    realm = res.json_output["realm"]
+
+    # Must have deleted the old type=ad realm first and recreated as type=ldap + user_attr=sAMAccountName
+    assert any(v == "delete" and p == f"/access/domains/{realm}" for v, p, _ in ns8_harness.pvesh_calls), (
+        f"Expected pvesh delete /access/domains/{realm} before recreating legacy type=ad as type=ldap"
+    )
+    migrated = next(d for d in ns8_harness.pve_domains if d.get("realm") == realm)
+    assert migrated.get("type") == "ldap", f"Expected Samba AD realm to use search-then-bind type='ldap', got {migrated}"
+    assert migrated.get("user_attr") == "sAMAccountName", (
+        f"Expected user_attr='sAMAccountName' on Samba AD LDAP realm, got {migrated}"
+    )
+    assert "domain" not in migrated, f"PVE::Auth::LDAP rejects 'domain' property: {migrated}"
+    assert migrated.get("base_dn") and migrated.get("bind_dn")
+    assert any(u.get("userid") == f"genera@{realm}" for u in ns8_harness.pve_users)
+
+
+def test_multinode_wg0_port_binding_and_remote_traefik_instance_routing(ns8_harness) -> None:
+    """v1.2.2: Node 2 module must bind WG_PORT_ARGS on wg0 and support routing via Node 1's traefik1 over wg0."""
+    ns8_harness.seed_env(
+        MODULE_ID="proxmox1",
+        NODE_ID="2",
+        TCP_PORT="20001",
+        PVE_NODE_IP="10.254.239.2",
+        PVE_HOSTNAME="pve-node2",
+    )
+    ns8_harness.traefik_agent_id = "module/traefik2"
+    ns8_harness.redis.kv["node/2/default_instance/traefik"] = "traefik2"
+    ns8_harness.redis.hashes["node/2/vpn"] = {
+        "ip_address": "10.5.4.2",
+        "public_key": "mock-pub-node2",
+        "endpoint": "10.24.30.252:55820",
+    }
+    for iface in ns8_harness.host_interfaces:
+        if iface["ifname"] == "wg0":
+            iface["addr_info"] = [{"family": "inet", "local": "10.5.4.2", "prefixlen": 24}]
+    ns8_harness.traefik_providers = [
+        {"module_id": "traefik1", "node": "1", "module_seq": 1, "transport": "http", "ui_name": "Public Ingress"},
+        {"module_id": "traefik2", "node": "2", "module_seq": 2, "transport": "http", "ui_name": "Node 2 Traefik"},
+    ]
+
+    res = ns8_harness.run_action(
+        "configure-module",
+        input_data={
+            "fqdn": "pve.bls-isp.net",
+            "lets_encrypt": True,
+            "http2https": True,
+            "emergency_port_enabled": False,
+            "traefik_instance": "traefik1",
+        },
+    )
+    assert res.exit_code == 0, f"Multi-node traefik_instance configure-module failed: {res.stderr}"
+    ns8_harness.assert_env_dumped()
+
+    # 1. WG_PORT_ARGS must bind 10.5.4.2:20001:8006 on wg0
+    wg_port_args = ns8_harness.disk_env.get("WG_PORT_ARGS", "")
+    assert "10.5.4.2:" in wg_port_args and ":8006" in wg_port_args, (
+        f"Expected WG_PORT_ARGS binding 10.5.4.2:${{TCP_PORT}}:8006 on wg0, got {wg_port_args!r}"
+    )
+
+    # 2. set-route must target module/traefik1 with backend URL https://10.5.4.2:20001 over wg0
+    remote_route = ns8_harness.traefik_routes_by_agent.get(("module/traefik1", "proxmox1"))
+    assert remote_route is not None, (
+        f"Expected set-route on module/traefik1, got routes={ns8_harness.traefik_routes_by_agent}"
+    )
+    assert remote_route["url"] == "https://10.5.4.2:20001"
+    assert remote_route["skip_cert_verify"] is True
+    assert remote_route["host"] == "pve.bls-isp.net"
+
+    # 3. get-configuration must expose traefik_instance and available_traefik_instances
+    cfg = ns8_harness.run_action("get-configuration").json_output
+    assert cfg["traefik_instance"] == "traefik1"
+    by_inst = {item["instance"]: item for item in cfg["available_traefik_instances"]}
+    assert by_inst["traefik1"]["node_id"] == 1 and by_inst["traefik1"]["is_local"] is False
+    assert by_inst["traefik2"]["node_id"] == 2 and by_inst["traefik2"]["is_local"] is True

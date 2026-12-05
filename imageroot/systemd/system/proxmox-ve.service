@@ -17,6 +17,7 @@ Environment=VM_STORAGE_PATH=/var/lib/nethserver/proxmox1/vz
 Environment=KVM_DEVICE_ARGS=
 Environment=VHOST_NET_ARGS=
 Environment=ZFS_DEVICE_ARGS=
+Environment=WG_PORT_ARGS=
 Environment=EMERGENCY_PORT_ARGS=
 EnvironmentFile=-/etc/nethserver/agent.env
 EnvironmentFile=-/var/lib/nethserver/proxmox1/state/agent.env
@@ -32,10 +33,11 @@ ExecStartPre=-/usr/sbin/modprobe fuse
 ExecStartPre=-/usr/sbin/modprobe tun
 ExecStartPre=/bin/rm -f %t/${MODULE_ID}-pve.pid %t/${MODULE_ID}-pve.ctr-id
 ExecStartPre=/bin/mkdir -p ${VM_STORAGE_PATH} /var/lib/nethserver/${MODULE_ID}/pve-cluster
-# Conditional hardware passthrough:
+# Conditional hardware & network bindings:
 # - KVM_DEVICE_ARGS passes --device=/dev/kvm when host KVM is available
 # - VHOST_NET_ARGS passes --device=/dev/vhost-net when host vhost-net is available
 # - ZFS_DEVICE_ARGS passes --device=/dev/zfs when Host-ZFS passthrough is enabled
+# - WG_PORT_ARGS binds ${WG_IP}:${TCP_PORT}:8006 on NS8 WireGuard wg0 for multi-node Traefik ingress
 # - EMERGENCY_PORT_ARGS exposes host emergency port only when emergency_port_enabled=True
 ExecStart=/usr/bin/podman run \
     --conmon-pidfile %t/${MODULE_ID}-pve.pid \
@@ -57,6 +59,7 @@ ExecStart=/usr/bin/podman run \
     $VHOST_NET_ARGS \
     $ZFS_DEVICE_ARGS \
     -p 127.0.0.1:${TCP_PORT}:8006 \
+    $WG_PORT_ARGS \
     $EMERGENCY_PORT_ARGS \
     -v /var/lib/nethserver/${MODULE_ID}/pve-cluster:/var/lib/pve-cluster \
     -v ${VM_STORAGE_PATH}:/var/lib/vz \

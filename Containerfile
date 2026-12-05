@@ -27,7 +27,7 @@ LABEL org.opencontainers.image.source="https://github.com/BLS-ISP/ns8-proxmox" \
       org.nethserver.rootfull="1" \
       org.nethserver.max-per-node="1" \
       org.nethserver.tcp-ports-demand="1" \
-      org.nethserver.authorizations="traefik@node:routeadm node:fwadm cluster:accountconsumer" \
+      org.nethserver.authorizations="traefik@any:routeadm node:fwadm cluster:accountconsumer" \
       org.nethserver.images="ghcr.io/bls-isp/proxmox-ve:latest"
 
 ENTRYPOINT ["/"]

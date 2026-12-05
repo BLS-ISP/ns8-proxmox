@@ -351,6 +351,9 @@ def test_systemd_service_no_pull_always_and_localhost_port_binding() -> None:
     assert "ZFS_DEVICE_ARGS" in joined_active, (
         "proxmox-ve.service must support conditional /dev/zfs passthrough via ZFS_DEVICE_ARGS"
     )
+    assert "WG_PORT_ARGS" in joined_active, (
+        "proxmox-ve.service must support NS8 WireGuard wg0 multi-node Traefik ingress via WG_PORT_ARGS"
+    )
     assert "modprobe" in joined_active and "fuse" in joined_active and "tun" in joined_active, (
         "proxmox-ve.service must pre-load fuse and tun kernel modules via ExecStartPre modprobe"
     )
@@ -437,6 +440,9 @@ def test_lf_only_line_endings_and_root_containerfile() -> None:
         "org.nethserver.images",
     ):
         assert required_label in cf_text, f"Root Containerfile missing mandatory label {required_label}"
+    assert "traefik@any:routeadm" in cf_text, (
+        "Root Containerfile must request traefik@any:routeadm for multi-node NS8 Traefik ingress over wg0"
+    )
 
 
 def test_pve_container_runtime_units_and_scripts() -> None:
@@ -490,6 +496,9 @@ def test_pve_container_runtime_units_and_scripts() -> None:
     )
     assert "podman restart" in ci_wf, (
         ".github/workflows/build-images.yml must test container restart persistence (podman restart)"
+    )
+    assert "podman network reload" in ci_wf and "sAMAccountName" in ci_wf, (
+        ".github/workflows/build-images.yml must smoke-test podman network reload and real LDAP sAMAccountName ticket login"
     )
 
 

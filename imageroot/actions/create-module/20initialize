@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Initialize ns8-proxmox module environment, deterministic overlay IP, and systemd unit."""
+"""Initialize ns8-proxmox module environment, deterministic overlay IP, wg0 port binding, and systemd unit."""
 
 from __future__ import annotations
 
@@ -9,6 +9,12 @@ import subprocess
 import sys
 
 import agent
+
+_BIN_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "bin")
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
+
+import pve_api  # noqa: E402
 
 DEFAULT_ADMIN_GROUPS = "Domain Admins,admins,administrators"
 DEFAULT_PVE_ROLE = "Administrator"
@@ -25,6 +31,7 @@ def _parse_node_id(raw: str | None) -> int:
 def main() -> None:
     module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
     node_id = _parse_node_id(os.environ.get("NODE_ID", "1"))
+    tcp_port = os.environ.get("TCP_PORT", "20001").strip() or "20001"
 
     pve_node_ip = f"10.254.239.{node_id}"
     pve_hostname = f"pve-node{node_id}"
@@ -33,10 +40,20 @@ def main() -> None:
     kvm_device_args = "--device=/dev/kvm" if os.path.exists("/dev/kvm") else ""
     vhost_net_args = "--device=/dev/vhost-net" if os.path.exists("/dev/vhost-net") else ""
 
+    rdb = None
+    try:
+        rdb = agent.redis_connect()
+    except Exception:
+        pass
+    wg_ip = pve_api.detect_node_wg_ip(node_id, rdb=rdb)
+    wg_port_args = f"-p {wg_ip}:{tcp_port}:8006" if wg_ip else ""
+
     # Note: Do NOT pin PROXMOX_VE_IMAGE in state/environment so state/agent.env always controls image upgrades
     agent.set_env("PVE_NODE_IP", pve_node_ip)
     agent.set_env("PVE_HOSTNAME", pve_hostname)
     agent.set_env("VM_STORAGE_PATH", vm_storage_path)
+    agent.set_env("WG_IP", wg_ip)
+    agent.set_env("WG_PORT_ARGS", wg_port_args)
     agent.set_env("EMERGENCY_PORT_ENABLED", "False")
     agent.set_env("EMERGENCY_PORT_ARGS", "")
     agent.set_env("KVM_DEVICE_ARGS", kvm_device_args)
@@ -45,6 +62,7 @@ def main() -> None:
     agent.set_env("FQDN", "")
     agent.set_env("PVE_FQDN", "")
     agent.set_env("TRAEFIK_HOST", "")
+    agent.set_env("TRAEFIK_INSTANCE", "")
     agent.set_env("LETS_ENCRYPT", "False")
     agent.set_env("TRAEFIK_LETS_ENCRYPT", "False")
     agent.set_env("HTTP2HTTPS", "True")
@@ -89,7 +107,6 @@ def main() -> None:
             os.makedirs("/etc/systemd/system", exist_ok=True)
             unit_dst = pathlib.Path("/etc/systemd/system/proxmox-ve.service")
             unit_dst.write_bytes(unit_src.read_bytes())
-            # Expose ${MODULE_ID}-pve.service symlink so NS8 core get-status discovers the rootful service
             alias_link = f"/etc/systemd/system/{module_id}-pve.service"
             if os.path.lexists(alias_link):
                 os.unlink(alias_link)
