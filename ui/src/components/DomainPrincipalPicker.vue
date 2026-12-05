@@ -271,7 +271,6 @@ export default {
     return {
       searchQuery: "",
       isDropdownOpen: false,
-      debounceHandle: null,
     };
   },
   computed: {
@@ -324,9 +323,6 @@ export default {
   },
   beforeDestroy() {
     document.removeEventListener("mousedown", this.onDocumentMouseDown);
-    if (this.debounceHandle) {
-      clearTimeout(this.debounceHandle);
-    }
   },
   methods: {
     getEntryId(entry) {
@@ -407,7 +403,7 @@ export default {
         this.$emit("input", [...(this.value || []), q]);
       }
       this.searchQuery = "";
-      this.emitDebouncedSearch("");
+      this.$emit("search", "");
     },
     openDropdown() {
       if (!this.disabled) {
@@ -430,25 +426,17 @@ export default {
     },
     onSearchInput() {
       this.isDropdownOpen = true;
-      this.emitDebouncedSearch(this.trimmedQuery);
+      this.$emit("search", this.trimmedQuery);
     },
     clearSearch() {
       this.searchQuery = "";
-      this.emitDebouncedSearch("");
-    },
-    emitDebouncedSearch(query) {
-      if (this.debounceHandle) {
-        clearTimeout(this.debounceHandle);
-      }
-      this.debounceHandle = setTimeout(() => {
-        this.$emit("search", query);
-      }, 280);
+      this.$emit("search", "");
     },
     onEnterKey() {
       if (this.filteredItems.length === 1) {
         this.togglePrincipal(this.getEntryId(this.filteredItems[0]));
         this.searchQuery = "";
-        this.emitDebouncedSearch("");
+        this.$emit("search", "");
       } else if (this.canAddCustomQuery) {
         this.addCustomPrincipal();
       }

@@ -66,6 +66,8 @@ EXPECTED_UI_MODULE_ACTIONS = {
 
 REQUIRED_CORE_I18N_KEYS = (
     ("action", "list-installed-modules"),
+    ("action", "list-domain-users"),
+    ("action", "list-domain-groups"),
     ("task", "cannot_create_task"),
     ("error", "cannot_retrieve_installed_modules"),
     ("error", "cannot_retrieve_module_info"),
@@ -264,6 +266,22 @@ def test_all_imageroot_agent_calls_exist_in_upstream_ns8_core() -> None:
     assert not violations, (
         "Non-existent NethServer/ns8-core agent attributes referenced in imageroot/:\n"
         + "\n".join(sorted(set(violations)))
+    )
+
+    # Also verify no imageroot script invokes forbidden cluster/list-* tasks (403 under cluster:accountconsumer)
+    forbidden_cluster_actions = {"list-user-domains", "list-domain-users", "list-domain-groups"}
+    rbac_offenders: list[str] = []
+    for py_file in py_files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                for arg in [*node.args, *(kw.value for kw in node.keywords)]:
+                    if isinstance(arg, ast.Constant) and arg.value in forbidden_cluster_actions:
+                        rbac_offenders.append(
+                            f"{py_file.relative_to(REPO_ROOT)}:{node.lineno} calls forbidden cluster task {arg.value!r}"
+                        )
+    assert not rbac_offenders, (
+        "Unauthorized cluster task calls under cluster:accountconsumer:\n" + "\n".join(rbac_offenders)
     )
 
 
@@ -722,3 +740,10 @@ def test_ui_actions_and_payload_keys_match_imageroot_contracts() -> None:
         f"UI views are missing task calls for expected backend actions: {sorted(missing_ui_wiring)}"
     )
     assert not contract_errors, "Frontend-Backend action/payload contract mismatches:\n" + "\n".join(contract_errors)
+
+    # v1.2.1: Settings.vue must query NS8 directory users & groups directly via createClusterTaskForApp
+    settings_text = _strip_js_and_html_comments((ui_views / "Settings.vue").read_text(encoding="utf-8"))
+    assert "createClusterTaskForApp" in settings_text, "Settings.vue must use createClusterTaskForApp for cluster tasks"
+    assert "list-domain-users" in settings_text and "list-domain-groups" in settings_text, (
+        "Settings.vue must load directory users and groups via cluster list-domain-users & list-domain-groups"
+    )

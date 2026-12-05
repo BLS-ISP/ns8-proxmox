@@ -257,9 +257,9 @@
                 v-model="selectedAdminUsers"
                 principalType="user"
                 tagKind="blue"
-                :items="directoryUsers"
-                :totalCount="directoryTotalUsers"
-                :loading="loading.listDomainPrincipalsUsers"
+                :items="filteredDirectoryUsers"
+                :totalCount="allDirectoryUsers.length"
+                :loading="loading.listDomainUsers"
                 :disabled="loading.syncUserDomain || !selectedDomain"
                 :title="$t('settings.admin_users_label')"
                 :placeholder="$t('settings.user_search_placeholder')"
@@ -282,9 +282,9 @@
                 v-model="selectedAdminGroups"
                 principalType="group"
                 tagKind="teal"
-                :items="directoryGroups"
-                :totalCount="directoryTotalGroups"
-                :loading="loading.listDomainPrincipalsGroups"
+                :items="filteredDirectoryGroups"
+                :totalCount="allDirectoryGroups.length"
+                :loading="loading.listDomainGroups"
                 :disabled="loading.syncUserDomain || !selectedDomain"
                 :title="$t('settings.admin_groups_label')"
                 :placeholder="$t('settings.group_search_placeholder')"
@@ -399,10 +399,12 @@ export default {
       selectedPveRole: "Administrator",
       selectedAdminUsers: [],
       selectedAdminGroups: [...DEFAULT_ADMIN_GROUPS],
-      directoryUsers: [],
-      directoryGroups: [],
-      directoryTotalUsers: 0,
-      directoryTotalGroups: 0,
+      allDirectoryUsers: [],
+      allDirectoryGroups: [],
+      directoryCache: {},
+      userSearchFilter: "",
+      groupSearchFilter: "",
+      fallbackTriggeredForDomain: "",
       userDomainOptions: [],
       saveSuccessMessage: "",
       syncSummary: null,
@@ -410,8 +412,8 @@ export default {
         getConfiguration: false,
         configureModule: false,
         listUserDomains: false,
-        listDomainPrincipalsUsers: false,
-        listDomainPrincipalsGroups: false,
+        listDomainUsers: false,
+        listDomainGroups: false,
         syncUserDomain: false,
       },
       error: {
@@ -430,10 +432,32 @@ export default {
   computed: {
     ...mapState(["instanceName", "core"]),
     isLoadingDirectory() {
-      return (
-        this.loading.listDomainPrincipalsUsers ||
-        this.loading.listDomainPrincipalsGroups
-      );
+      return this.loading.listDomainUsers || this.loading.listDomainGroups;
+    },
+    filteredDirectoryUsers() {
+      const q = (this.userSearchFilter || "").trim().toLowerCase();
+      if (!q) {
+        return this.allDirectoryUsers;
+      }
+      return this.allDirectoryUsers.filter((u) => {
+        const username = String(u.user || "").toLowerCase();
+        const displayName = String(u.display_name || "").toLowerCase();
+        const mail = String(u.mail || "").toLowerCase();
+        return (
+          username.includes(q) || displayName.includes(q) || mail.includes(q)
+        );
+      });
+    },
+    filteredDirectoryGroups() {
+      const q = (this.groupSearchFilter || "").trim().toLowerCase();
+      if (!q) {
+        return this.allDirectoryGroups;
+      }
+      return this.allDirectoryGroups.filter((g) => {
+        const groupName = String(g.group || "").toLowerCase();
+        const description = String(g.description || "").toLowerCase();
+        return groupName.includes(q) || description.includes(q);
+      });
     },
     pveRoleOptions() {
       return [
@@ -476,8 +500,10 @@ export default {
       },
     },
     selectedDomain(newDomain, oldDomain) {
-      if (newDomain && newDomain !== oldDomain && this.core && this.instanceName) {
-        this.listDomainPrincipals("", "all");
+      if (newDomain && newDomain !== oldDomain && this.core) {
+        this.userSearchFilter = "";
+        this.groupSearchFilter = "";
+        this.loadDomainDirectory(newDomain, false);
       }
     },
   },
@@ -507,6 +533,47 @@ export default {
           .filter(Boolean);
       }
       return [...fallbackList];
+    },
+    normalizeDirectoryUsers(rawUsers) {
+      if (!Array.isArray(rawUsers)) {
+        return [];
+      }
+      return rawUsers
+        .filter((u) => u && u.user)
+        .map((u) => ({
+          user: String(u.user),
+          display_name: String(u.display_name || ""),
+          mail: String(u.mail || ""),
+          locked: Boolean(u.locked),
+        }));
+    },
+    normalizeDirectoryGroups(rawGroups) {
+      if (!Array.isArray(rawGroups)) {
+        return [];
+      }
+      return rawGroups
+        .filter((g) => g && g.group)
+        .map((g) => ({
+          group: String(g.group),
+          description: String(g.description || ""),
+          member_count:
+            typeof g.member_count === "number"
+              ? g.member_count
+              : Array.isArray(g.users)
+              ? g.users.length
+              : undefined,
+        }));
+    },
+    ensureCacheEntry(domain) {
+      if (!this.directoryCache[domain]) {
+        this.$set(this.directoryCache, domain, {
+          users: [],
+          groups: [],
+          usersLoaded: false,
+          groupsLoaded: false,
+        });
+      }
+      return this.directoryCache[domain];
     },
     async getConfiguration() {
       this.loading.getConfiguration = true;
@@ -621,57 +688,186 @@ export default {
     },
     reloadDirectory() {
       if (this.selectedDomain) {
-        this.listDomainPrincipals("", "all");
+        this.$delete(this.directoryCache, this.selectedDomain);
+        this.loadDomainDirectory(this.selectedDomain, true);
       }
     },
     onUserSearch(query) {
-      if (this.selectedDomain) {
-        this.listDomainPrincipals(query, "user");
-      }
+      // Instant 0ms client-side search over cached domain users
+      this.userSearchFilter = typeof query === "string" ? query : "";
     },
     onGroupSearch(query) {
-      if (this.selectedDomain) {
-        this.listDomainPrincipals(query, "group");
-      }
+      // Instant 0ms client-side search over cached domain groups
+      this.groupSearchFilter = typeof query === "string" ? query : "";
     },
-    async listDomainPrincipals(searchQuery = "", targetScope = "all") {
-      if (!this.core || !this.instanceName || !this.selectedDomain) {
+    loadDomainDirectory(domain, forceReload = false) {
+      if (!this.core || !domain) {
+        return;
+      }
+      this.error.listDomainPrincipals = "";
+      this.fallbackTriggeredForDomain = "";
+
+      const cached = this.directoryCache[domain];
+      if (!forceReload && cached && cached.usersLoaded && cached.groupsLoaded) {
+        this.allDirectoryUsers = cached.users;
+        this.allDirectoryGroups = cached.groups;
         return;
       }
 
-      this.error.listDomainPrincipals = "";
-      if (targetScope === "all" || targetScope === "user") {
-        this.loading.listDomainPrincipalsUsers = true;
-      }
-      if (targetScope === "all" || targetScope === "group") {
-        this.loading.listDomainPrincipalsGroups = true;
-      }
+      this.listClusterDomainUsers(domain);
+      this.listClusterDomainGroups(domain);
+    },
+    async listClusterDomainUsers(domain) {
+      this.loading.listDomainUsers = true;
+      const eventId = this.getUuid();
 
-      const domainVal = this.selectedDomain;
-      const searchVal = typeof searchQuery === "string" ? searchQuery.trim() : "";
+      this.core.$root.$once(
+        `list-domain-users-completed-${eventId}`,
+        (taskContext, taskResult) => {
+          const rawUsers =
+            (taskResult && taskResult.output && taskResult.output.users) || [];
+          const normalized = this.normalizeDirectoryUsers(rawUsers);
+          const entry = this.ensureCacheEntry(domain);
+          entry.users = normalized;
+          entry.usersLoaded = true;
+          if (this.selectedDomain === domain) {
+            this.allDirectoryUsers = normalized;
+          }
+          this.loading.listDomainUsers = false;
+        }
+      );
+      this.core.$root.$once(`list-domain-users-aborted-${eventId}`, () => {
+        this.loading.listDomainUsers = false;
+        this.triggerFallbackPrincipalsOnce(domain);
+      });
+
+      const res = await to(
+        this.createClusterTaskForApp({
+          action: "list-domain-users",
+          data: {
+            domain,
+          },
+          extra: {
+            title: this.$t("action.list-domain-users"),
+            isNotificationHidden: true,
+            eventId,
+          },
+        })
+      );
+      const err = res[0];
+      if (err) {
+        this.loading.listDomainUsers = false;
+        this.triggerFallbackPrincipalsOnce(domain);
+      }
+    },
+    async listClusterDomainGroups(domain) {
+      this.loading.listDomainGroups = true;
+      const eventId = this.getUuid();
+
+      this.core.$root.$once(
+        `list-domain-groups-completed-${eventId}`,
+        (taskContext, taskResult) => {
+          const rawGroups =
+            (taskResult && taskResult.output && taskResult.output.groups) || [];
+          const normalized = this.normalizeDirectoryGroups(rawGroups);
+          const entry = this.ensureCacheEntry(domain);
+          entry.groups = normalized;
+          entry.groupsLoaded = true;
+          if (this.selectedDomain === domain) {
+            this.allDirectoryGroups = normalized;
+          }
+          this.loading.listDomainGroups = false;
+        }
+      );
+      this.core.$root.$once(`list-domain-groups-aborted-${eventId}`, () => {
+        this.loading.listDomainGroups = false;
+        this.triggerFallbackPrincipalsOnce(domain);
+      });
+
+      const res = await to(
+        this.createClusterTaskForApp({
+          action: "list-domain-groups",
+          data: {
+            domain,
+          },
+          extra: {
+            title: this.$t("action.list-domain-groups"),
+            isNotificationHidden: true,
+            eventId,
+          },
+        })
+      );
+      const err = res[0];
+      if (err) {
+        this.loading.listDomainGroups = false;
+        this.triggerFallbackPrincipalsOnce(domain);
+      }
+    },
+    triggerFallbackPrincipalsOnce(domain) {
+      if (this.fallbackTriggeredForDomain === domain) {
+        return;
+      }
+      this.fallbackTriggeredForDomain = domain;
+      this.fallbackListDomainPrincipals(domain);
+    },
+    async fallbackListDomainPrincipals(domain) {
+      if (!this.core || !this.instanceName || !domain) {
+        return;
+      }
+      this.loading.listDomainUsers = true;
+      this.loading.listDomainGroups = true;
+
+      const domainVal = domain;
+      const searchVal = "";
       const limitVal = 500;
       const eventId = this.getUuid();
 
       this.core.$root.$once(
         `list-domain-principals-completed-${eventId}`,
-        (taskContext, taskResult) =>
-          this.listDomainPrincipalsCompleted(
-            taskContext,
-            taskResult,
-            targetScope
-          )
+        (taskContext, taskResult) => {
+          const out = (taskResult && taskResult.output) || {};
+          const normalizedUsers = this.normalizeDirectoryUsers(out.users);
+          const normalizedGroups = this.normalizeDirectoryGroups(out.groups);
+          const entry = this.ensureCacheEntry(domainVal);
+          entry.users = normalizedUsers;
+          entry.groups = normalizedGroups;
+          entry.usersLoaded = true;
+          entry.groupsLoaded = true;
+          if (this.selectedDomain === domainVal) {
+            this.allDirectoryUsers = normalizedUsers;
+            this.allDirectoryGroups = normalizedGroups;
+          }
+          this.loading.listDomainUsers = false;
+          this.loading.listDomainGroups = false;
+        }
       );
       this.core.$root.$once(
         `list-domain-principals-aborted-${eventId}`,
-        (taskResult) => this.listDomainPrincipalsAborted(taskResult, targetScope)
+        (taskResult) => {
+          this.loading.listDomainUsers = false;
+          this.loading.listDomainGroups = false;
+          this.error.listDomainPrincipals = this.$t(
+            "settings.cannot_load_domain_principals"
+          );
+          this.createErrorNotificationForApp(
+            taskResult,
+            this.$t("settings.cannot_load_domain_principals")
+          );
+        }
       );
       this.core.$root.$once(
         `list-domain-principals-validation-failed-${eventId}`,
-        (validationErrors) =>
-          this.listDomainPrincipalsValidationFailed(
-            validationErrors,
-            targetScope
-          )
+        (validationErrors) => {
+          this.loading.listDomainUsers = false;
+          this.loading.listDomainGroups = false;
+          for (const validationError of validationErrors) {
+            this.error.listDomainPrincipals = this.getI18nStringWithFallback(
+              "settings.validation_" + validationError.error,
+              "error." + validationError.error,
+              this.core
+            );
+          }
+        }
       );
 
       const res = await to(
@@ -691,68 +887,11 @@ export default {
       );
       const err = res[0];
       if (err) {
-        if (targetScope === "all" || targetScope === "user") {
-          this.loading.listDomainPrincipalsUsers = false;
-        }
-        if (targetScope === "all" || targetScope === "group") {
-          this.loading.listDomainPrincipalsGroups = false;
-        }
-        this.createErrorNotificationForApp(
-          err,
-          `${this.$t("task.cannot_create_task")} ${this.$t(
-            "action.list-domain-principals"
-          )}`
+        this.loading.listDomainUsers = false;
+        this.loading.listDomainGroups = false;
+        this.error.listDomainPrincipals = this.$t(
+          "settings.cannot_load_domain_principals"
         );
-      }
-    },
-    listDomainPrincipalsCompleted(taskContext, taskResult, targetScope) {
-      const out = (taskResult && taskResult.output) || {};
-      if (targetScope === "all" || targetScope === "user") {
-        this.directoryUsers = Array.isArray(out.users) ? out.users : [];
-        this.directoryTotalUsers =
-          typeof out.total_users === "number"
-            ? out.total_users
-            : this.directoryUsers.length;
-        this.loading.listDomainPrincipalsUsers = false;
-      }
-      if (targetScope === "all" || targetScope === "group") {
-        this.directoryGroups = Array.isArray(out.groups) ? out.groups : [];
-        this.directoryTotalGroups =
-          typeof out.total_groups === "number"
-            ? out.total_groups
-            : this.directoryGroups.length;
-        this.loading.listDomainPrincipalsGroups = false;
-      }
-    },
-    listDomainPrincipalsAborted(taskResult, targetScope) {
-      if (targetScope === "all" || targetScope === "user") {
-        this.loading.listDomainPrincipalsUsers = false;
-      }
-      if (targetScope === "all" || targetScope === "group") {
-        this.loading.listDomainPrincipalsGroups = false;
-      }
-      this.error.listDomainPrincipals = this.$t(
-        "settings.cannot_load_domain_principals"
-      );
-      this.createErrorNotificationForApp(
-        taskResult,
-        this.$t("settings.cannot_load_domain_principals")
-      );
-    },
-    listDomainPrincipalsValidationFailed(validationErrors, targetScope) {
-      if (targetScope === "all" || targetScope === "user") {
-        this.loading.listDomainPrincipalsUsers = false;
-      }
-      if (targetScope === "all" || targetScope === "group") {
-        this.loading.listDomainPrincipalsGroups = false;
-      }
-      for (const validationError of validationErrors) {
-        const msg = this.getI18nStringWithFallback(
-          "settings.validation_" + validationError.error,
-          "error." + validationError.error,
-          this.core
-        );
-        this.error.listDomainPrincipals = msg;
       }
     },
     validateSettingsForm() {

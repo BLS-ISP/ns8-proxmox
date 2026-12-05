@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Query and filter NS8 Samba AD / OpenLDAP users and groups for live UI multi-select pickers."""
+"""Query and filter NS8 Samba AD / OpenLDAP users and groups via Ldapproxy + Ldapclient.
+
+Uses only `cluster:accountconsumer`-permitted APIs (`Ldapproxy().get_domains_list()`,
+`agent.get_bound_domain_list()`, `agent.bind_user_domains()`, `Ldapproxy().get_domain()`,
+and `agent.ldapclient.Ldapclient.factory(**dom_cfg)`) — never calling cluster admin-only
+actions (`list-user-domains`, `list-domain-users`, `list-domain-groups`).
+"""
 
 from __future__ import annotations
 
@@ -10,7 +16,6 @@ from typing import Any
 import agent
 import agent.ldapclient
 import agent.ldapproxy
-import agent.tasks
 
 
 def _read_stdin_json() -> dict[str, Any]:
@@ -21,86 +26,24 @@ def _read_stdin_json() -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _resolve_domain_metadata(domain_name: str) -> tuple[bool, str]:
-    """Verify `domain_name` exists in NS8 and return `(exists, schema)` without requiring prior binding."""
-    res = agent.tasks.run(
-        agent_id="cluster",
-        action="list-user-domains",
-        data={},
-        extra={"isNotificationHidden": True},
-    )
-    domains = (res or {}).get("output", {}).get("domains", [])
-    for dom in domains if isinstance(domains, list) else []:
-        if isinstance(dom, dict) and dom.get("name") == domain_name:
-            return True, str(dom.get("schema") or "ad").strip().lower()
-
+def _ensure_domain_bound_and_load_config(domain_name: str) -> dict[str, Any]:
+    """Verify `domain_name` exists via Redis (`Ldapproxy.get_domains_list`), ensure bound, and load config."""
     lp_probe = agent.ldapproxy.Ldapproxy()
-    known = lp_probe.get_domains_list()
-    if isinstance(known, list) and domain_name in known:
-        return True, "ad"
+    known_domains = lp_probe.get_domains_list()
+    if not isinstance(known_domains, list) or domain_name not in known_domains:
+        raise KeyError(f"NS8 user domain {domain_name!r} was not found")
 
-    return False, "ad"
+    rdb = agent.redis_connect()
+    bound_domains = agent.get_bound_domain_list(rdb)
+    if domain_name not in bound_domains:
+        updated_domains = list(dict.fromkeys([*bound_domains, domain_name]))
+        agent.bind_user_domains(updated_domains)
 
-
-def _fetch_principals_from_cluster(domain_name: str) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
-    """Query `cluster/list-domain-users` and `cluster/list-domain-groups` via `cluster:accountconsumer`."""
-    res_u = agent.tasks.run(
-        agent_id="cluster",
-        action="list-domain-users",
-        data={"domain": domain_name},
-        extra={"isNotificationHidden": True},
-    )
-    res_g = agent.tasks.run(
-        agent_id="cluster",
-        action="list-domain-groups",
-        data={"domain": domain_name},
-        extra={"isNotificationHidden": True},
-    )
-
-    users_out: list[dict[str, Any]] | None = None
-    groups_out: list[dict[str, Any]] | None = None
-
-    if isinstance(res_u, dict) and res_u.get("exit_code", 0) == 0:
-        u_payload = res_u.get("output")
-        if isinstance(u_payload, dict) and isinstance(u_payload.get("users"), list):
-            users_out = u_payload["users"]
-
-    if isinstance(res_g, dict) and res_g.get("exit_code", 0) == 0:
-        g_payload = res_g.get("output")
-        if isinstance(g_payload, dict) and isinstance(g_payload.get("groups"), list):
-            groups_out = g_payload["groups"]
-
-    return users_out, groups_out
-
-
-def _fallback_ldapclient_principals(domain_name: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
-    """Fallback to direct `agent.ldapclient.Ldapclient` if cluster action output was unavailable."""
-    users_list: list[dict[str, Any]] = []
-    groups_list: list[dict[str, Any]] = []
-    schema = "ad"
-
-    try:
-        rdb = agent.redis_connect()
-        bound = agent.get_bound_domain_list(rdb)
-        if domain_name not in bound:
-            return users_list, groups_list, schema
-
-        dom_cfg = agent.ldapproxy.Ldapproxy().get_domain(domain_name)
-        if not isinstance(dom_cfg, dict):
-            return users_list, groups_list, schema
-
-        schema = str(dom_cfg.get("schema") or "ad").strip().lower()
-        with agent.ldapclient.Ldapclient.factory(**dom_cfg) as lc:
-            raw_u = lc.list_users(extra_info=True)
-            if isinstance(raw_u, list):
-                users_list = raw_u
-            raw_g = lc.list_groups()
-            if isinstance(raw_g, list):
-                groups_list = raw_g
-    except Exception:
-        pass
-
-    return users_list, groups_list, schema
+    # Fresh Ldapproxy instance after bind_user_domains so bound_domain_list snapshot includes domain_name
+    dom_cfg = agent.ldapproxy.Ldapproxy().get_domain(domain_name)
+    if not isinstance(dom_cfg, dict) or not dom_cfg.get("schema"):
+        raise KeyError(f"NS8 user domain {domain_name!r} configuration could not be loaded")
+    return dom_cfg
 
 
 def _normalize_users(raw_users: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -113,11 +56,21 @@ def _normalize_users(raw_users: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not uname or uname.lower() in seen:
             continue
         seen.add(uname.lower())
+        mail_val = item.get("mail")
+        if isinstance(mail_val, list):
+            mail_str = str(mail_val[0]).strip() if mail_val else ""
+        else:
+            mail_str = str(mail_val or "").strip()
+        disp_val = item.get("display_name")
+        if isinstance(disp_val, list):
+            disp_str = str(disp_val[0]).strip() if disp_val else ""
+        else:
+            disp_str = str(disp_val or "").strip()
         normalized.append(
             {
                 "user": uname,
-                "display_name": str(item.get("display_name") or "").strip(),
-                "mail": str(item.get("mail") or "").strip(),
+                "display_name": disp_str,
+                "mail": mail_str,
                 "locked": bool(item.get("locked", False)),
             }
         )
@@ -173,8 +126,9 @@ def main() -> None:
         )
         sys.exit(2)
 
-    exists, schema = _resolve_domain_metadata(domain)
-    if not exists:
+    try:
+        dom_cfg = _ensure_domain_bound_and_load_config(domain)
+    except KeyError:
         agent.set_status("validation-failed")
         json.dump(
             [{"field": "domain", "parameter": "domain", "value": domain, "error": "domain_not_found"}],
@@ -182,18 +136,17 @@ def main() -> None:
         )
         sys.exit(2)
 
-    raw_users, raw_groups = _fetch_principals_from_cluster(domain)
-    if raw_users is None or raw_groups is None:
-        fb_users, fb_groups, fb_schema = _fallback_ldapclient_principals(domain)
-        if raw_users is None:
-            raw_users = fb_users
-        if raw_groups is None:
-            raw_groups = fb_groups
-        if fb_schema:
-            schema = fb_schema
+    schema = str(dom_cfg.get("schema") or "ad").strip().lower()
 
-    all_users = _normalize_users(raw_users or [])
-    all_groups = _normalize_groups(raw_groups or [])
+    # Note: upstream LdapclientBase.__enter__() executes `pass` (returning None rather than self),
+    # so instantiate `lc` first and use `with lc:` (without `as`) so `lc` stays bound and unbinds on exit!
+    lc = agent.ldapclient.Ldapclient.factory(**dom_cfg)
+    with lc:
+        raw_users = lc.list_users(extra_info=True)
+        raw_groups = lc.list_groups()
+
+    all_users = _normalize_users(raw_users if isinstance(raw_users, list) else [])
+    all_groups = _normalize_groups(raw_groups if isinstance(raw_groups, list) else [])
 
     total_users = len(all_users)
     total_groups = len(all_groups)

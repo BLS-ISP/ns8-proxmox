@@ -367,6 +367,12 @@ class MockRedis:
     def close(self) -> None:
         pass
 
+    def __enter__(self) -> "MockRedis":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        pass
+
     def execute_command(self, *args: Any) -> Any:
         return None
 
@@ -1163,6 +1169,13 @@ class NS8MockHarness:
 
         # --- agent.tasks ---
         def tasks_run(agent_id: str, action: str, data: Any = {}, **kwargs: Any) -> dict[str, Any]:
+            # Enforce NS8 RBAC: module with `cluster:accountconsumer` can ONLY call `bind-user-domains` on `cluster`!
+            if agent_id == "cluster" and action != "bind-user-domains":
+                raise RuntimeError(
+                    f"403 Forbidden: cluster:accountconsumer only permits 'bind-user-domains' on cluster, "
+                    f"forbidden action={action!r}"
+                )
+
             # Validate payload strictly against upstream NS8 JSON Schemas!
             if action in UPSTREAM_TASK_SCHEMAS:
                 assert isinstance(data, dict), f"Upstream NS8 task {action!r} requires a JSON object payload, got {type(data)}"
@@ -1314,24 +1327,65 @@ class NS8MockHarness:
             pass
 
         class _MockLdapConnInstance:
-            def __init__(self, **kwargs: Any) -> None:
-                self.kwargs = kwargs
-                base_dn = str(kwargs.get("base_dn", "")).lower()
-                self._dom_key = "ldap.example.org" if "dc=ldap" in base_dn else "ad.example.org"
+            def __init__(
+                self,
+                host: str,
+                port: str | int,
+                bind_dn: str,
+                bind_password: str,
+                base_dn: str,
+                schema: str,
+                hidden_users: list[str],
+                hidden_groups: list[str],
+                **kwargs: Any,
+            ) -> None:
+                self.host = host
+                self.port = int(port)
+                self.bind_dn = bind_dn
+                self.bind_password = bind_password
+                self.base_dn = base_dn
+                self.schema = schema
+                self.hidden_users = hidden_users
+                self.hidden_groups = hidden_groups
+                self.extra_args = kwargs
+                self._dom_key = "ldap.example.org" if "dc=ldap" in str(base_dn).lower() else "ad.example.org"
 
-            def __enter__(self) -> "_MockLdapConnInstance":
-                return self
+            def __enter__(self) -> None:
+                # Exact upstream NethServer/ns8-core agent/ldapclient/base.py:48 behavior (`pass` -> returns None!)
+                return None
 
             def __exit__(self, *exc: Any) -> None:
                 pass
 
             def list_users(self, extra_info: bool = False) -> list[dict[str, Any]]:
                 entry = harness.domain_directory.get(self._dom_key, {"users": []})
-                return [dict(u) for u in entry.get("users", [])]
+                results: list[dict[str, Any]] = []
+                for u in entry.get("users", []):
+                    base_user: dict[str, Any] = {
+                        "user": u["user"],
+                        "display_name": u.get("display_name", ""),
+                        "locked": bool(u.get("locked", False)),
+                    }
+                    if extra_info:
+                        base_user["mail"] = u.get("mail", "")
+                        base_user["expired"] = bool(u.get("expired", False))
+                        base_user["password_expiration"] = int(u.get("password_expiration", -1))
+                        base_user["phone_extension"] = u.get("phone_extension", "")
+                        if self.schema == "ad":
+                            base_user["must_change"] = bool(u.get("must_change", False))
+                    results.append(base_user)
+                return results
 
             def list_groups(self) -> list[dict[str, Any]]:
                 entry = harness.domain_directory.get(self._dom_key, {"groups": []})
-                return [dict(g) for g in entry.get("groups", [])]
+                return [
+                    {
+                        "group": g["group"],
+                        "description": g.get("description", ""),
+                        "users": list(g.get("users", [])),
+                    }
+                    for g in entry.get("groups", [])
+                ]
 
             def get_group(self, group: str) -> dict[str, Any]:
                 entry = harness.domain_directory.get(self._dom_key, {"groups": [], "users": []})
@@ -1347,6 +1401,23 @@ class NS8MockHarness:
                             ],
                         }
                 raise LdapclientEntryNotFound(group)
+
+            def get_user(self, user: str) -> dict[str, Any]:
+                entry = harness.domain_directory.get(self._dom_key, {"groups": [], "users": []})
+                for u in entry.get("users", []):
+                    if u["user"].lower() == user.lower():
+                        member_groups = [
+                            {"group": g["group"], "description": g.get("description", "")}
+                            for g in entry.get("groups", [])
+                            if u["user"] in g.get("users", [])
+                        ]
+                        return {
+                            "user": u["user"],
+                            "display_name": u.get("display_name", ""),
+                            "groups": member_groups,
+                            "locked": bool(u.get("locked", False)),
+                        }
+                raise LdapclientEntryNotFound(user)
 
         class Ldapclient:
             @staticmethod

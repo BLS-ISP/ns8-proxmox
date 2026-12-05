@@ -26,6 +26,8 @@
     "configure-multinode": "Multi-Node-Topologie konfigurieren",
     "list-installed-modules": "Installierte Module auflisten",
     "list-user-domains": "NS8-Benutzerdomänen auflisten",
+    "list-domain-users": "NS8-Domänenbenutzer auflisten",
+    "list-domain-groups": "NS8-Domänengruppen auflisten",
     "list-domain-principals": "NS8-Domänenbenutzer und -gruppen durchsuchen",
     "list-backup-repositories": "Backup-Repositories auflisten",
     "list-backups": "Backups auflisten"

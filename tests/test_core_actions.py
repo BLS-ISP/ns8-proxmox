@@ -617,13 +617,50 @@ def test_list_domain_principals_full_listing_search_limit_and_unknown_domain(ns8
     assert res_lim.exit_code == 0
     assert len(res_lim.json_output["users"]) == 2
 
-    # 4. Unknown domain and empty domain exit 2 with validation-failed
+    # 4. OpenLDAP (rfc2307) domain listing works identically via LdapclientRfc2307
+    res_ldap = ns8_harness.run_action(
+        "list-domain-principals",
+        input_data={"domain": "ldap.example.org", "search": "", "limit": 500},
+    )
+    assert res_ldap.exit_code == 0, f"rfc2307 list-domain-principals failed: {res_ldap.stderr}"
+    out_ldap = res_ldap.json_output
+    assert out_ldap["schema"] == "rfc2307"
+    assert out_ldap["users"][0]["user"] == "ladmin"
+    assert out_ldap["users"][0]["mail"] == "ladmin@ldap.example.org"
+
+    # 5. Unknown domain and empty domain exit 2 with validation-failed
     res_unknown = ns8_harness.run_action(
         "list-domain-principals",
         input_data={"domain": "unknown.example.org"},
     )
     assert res_unknown.exit_code == 2
     assert "validation-failed" in ns8_harness.status_history
+
+
+def test_cluster_rbac_blocks_forbidden_cluster_tasks_and_enforces_ldapclient_signatures(ns8_harness) -> None:
+    """v1.2.1: cluster:accountconsumer must 403 on cluster/list-* tasks and Ldapclient.__enter__ returns None."""
+    import agent
+    import agent.ldapclient
+    import agent.ldapproxy
+    import agent.tasks
+
+    for forbidden_action in ("list-user-domains", "list-domain-users", "list-domain-groups"):
+        with pytest.raises(RuntimeError, match="403 Forbidden"):
+            agent.tasks.run(agent_id="cluster", action=forbidden_action, data={"domain": "ad.example.org"})
+
+    agent.bind_user_domains(["ad.example.org"])
+    dom_cfg = agent.ldapproxy.Ldapproxy().get_domain("ad.example.org")
+    assert dom_cfg is not None
+
+    lc = agent.ldapclient.Ldapclient.factory(**dom_cfg)
+    with lc as entered_val:
+        assert entered_val is None, "Upstream LdapclientBase.__enter__ returns None (not self)!"
+        users_no_extra = lc.list_users(extra_info=False)
+        assert "mail" not in users_no_extra[0]
+        users_extra = lc.list_users(extra_info=True)
+        assert users_extra[0]["mail"] == "genera@example.org"
+        with pytest.raises(TypeError):
+            lc.list_groups(True)  # type: ignore[call-arg]
 
 
 def test_sync_user_domain_accepts_array_principals_and_custom_pve_role(ns8_harness) -> None:

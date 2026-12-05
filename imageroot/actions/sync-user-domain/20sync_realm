@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Synchronize or remove an NS8 Samba AD / OpenLDAP user domain in Proxmox VE /access/domains.
 
-Performs end-to-end Proxmox AD/LDAP login & ACL readiness:
+Performs end-to-end Proxmox AD/LDAP login & ACL readiness using strictly `cluster:accountconsumer`-permitted
+NS8 APIs (`Ldapproxy().get_domains_list()`, `agent.bind_user_domains()`, `Ldapproxy().get_domain()`, and
+`agent.ldapclient.Ldapclient.factory(**dom_cfg)`):
 1. Opens NS8 host firewall (`10.88.0.0/16` rootful Podman bridge -> `tcp/<ldapproxy_port>`).
 2. Binds NS8 user domain and configures `/access/domains/<realm>` (`sync-defaults-options`, `case-sensitive=0`).
 3. Triggers `pvesh create /access/domains/<realm>/sync --scope both --enable-new 1` to populate `/etc/pve/user.cfg`.
 4. Accepts `admin_users` and `admin_groups` as either string arrays or comma-separated strings, resolves
-   space-containing AD group members, provisions `<user>@<realm>` in `/access/users`, and grants `pve_role`
-   (default `Administrator`) on `/` (`propagate: True`) to matching users and synced groups in `/access/acl`.
+   space-containing AD group members via `Ldapclient.get_group`, provisions `<user>@<realm>` in `/access/users`,
+   and grants `pve_role` (default `Administrator`) on `/` (`propagate: True`) to matching users and synced groups.
 """
 
 from __future__ import annotations
@@ -24,7 +26,6 @@ from typing import Any
 import agent
 import agent.ldapclient
 import agent.ldapproxy
-import agent.tasks
 
 _BIN_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "bin")
 if _BIN_DIR not in sys.path:
@@ -218,26 +219,11 @@ def _resolve_container_reachable_servers(
     return server1, server2
 
 
-def _domain_exists_in_ns8(domain_name: str) -> tuple[bool, dict[str, Any] | None]:
-    """Verify `domain_name` exists in NS8 BEFORE calling `agent.bind_user_domains`."""
+def _bind_and_load_ns8_domain(domain_name: str) -> dict[str, Any]:
+    """Verify domain exists via Redis `Ldapproxy().get_domains_list()`, bind via `bind_user_domains`, then load."""
     lp_probe = agent.ldapproxy.Ldapproxy()
     known_domains = lp_probe.get_domains_list()
-    if isinstance(known_domains, list) and domain_name in known_domains:
-        return True, None
-
-    res = agent.tasks.run(agent_id="cluster", action="list-user-domains", data={})
-    domains = (res or {}).get("output", {}).get("domains", [])
-    for dom in domains:
-        if isinstance(dom, dict) and dom.get("name") == domain_name:
-            return True, dom
-
-    return False, None
-
-
-def _bind_and_load_ns8_domain(domain_name: str) -> dict[str, Any]:
-    """Verify domain exists, bind module via `agent.bind_user_domains([domain_name])`, then load config."""
-    exists, cluster_fallback = _domain_exists_in_ns8(domain_name)
-    if not exists:
+    if not isinstance(known_domains, list) or domain_name not in known_domains:
         raise KeyError(f"NS8 user domain {domain_name!r} was not found")
 
     agent.bind_user_domains([domain_name])
@@ -246,54 +232,28 @@ def _bind_and_load_ns8_domain(domain_name: str) -> dict[str, Any]:
     info = lp.get_domain(domain_name)
     if isinstance(info, dict) and info.get("schema"):
         return info
-    if cluster_fallback is not None:
-        return cluster_fallback
 
     agent.bind_user_domains([])
     raise KeyError(f"NS8 user domain {domain_name!r} configuration could not be loaded")
 
 
-def _discover_group_members_via_ns8(
-    domain_name: str,
+def _discover_group_members_via_ldapclient(
     dom_cfg: dict[str, Any],
     admin_groups: list[str],
 ) -> list[str]:
     """Resolve members of `admin_groups` (including space-containing AD groups like `Domain Admins`)
-    via NS8 `cluster/list-domain-groups` and `agent.ldapclient.Ldapclient.get_group`.
+    directly via NS8's host-side `agent.ldapclient.Ldapclient`.
+
+    Note: upstream `LdapclientBase.__enter__()` executes `pass` (returning `None`), so we instantiate
+    `lc` first and enter `with lc:` without `as` so `lc` stays valid and unbinds cleanly on exit.
     """
     if not admin_groups:
         return []
 
-    wanted_lower = {g.lower() for g in admin_groups if g}
     members: list[str] = []
-
-    # 1. Try NS8 cluster list-domain-groups (`cluster:accountconsumer`)
     try:
-        res_g = agent.tasks.run(
-            agent_id="cluster",
-            action="list-domain-groups",
-            data={"domain": domain_name},
-            extra={"isNotificationHidden": True},
-        )
-        if isinstance(res_g, dict) and res_g.get("exit_code", 0) == 0:
-            groups_payload = (res_g.get("output") or {}).get("groups", [])
-            for grp in groups_payload if isinstance(groups_payload, list) else []:
-                if not isinstance(grp, dict):
-                    continue
-                gname = str(grp.get("group") or "").strip()
-                if gname.lower() in wanted_lower:
-                    for raw_u in grp.get("users") or []:
-                        uname = raw_u.get("user") if isinstance(raw_u, dict) else str(raw_u)
-                        uname = (uname or "").strip()
-                        if uname and uname not in members:
-                            members.append(uname)
-    except Exception:
-        pass
-
-    # 2. Also query direct host Ldapclient.get_group (AD group member DN resolution)
-    try:
-        client_ctx = agent.ldapclient.Ldapclient.factory(**dom_cfg)
-        with client_ctx as lc:
+        lc = agent.ldapclient.Ldapclient.factory(**dom_cfg)
+        with lc:
             for grp_name in admin_groups:
                 try:
                     grp_info = lc.get_group(grp_name)
@@ -314,7 +274,6 @@ def _discover_group_members_via_ns8(
 
 def _sync_realm_users_and_grant_acls(
     module_id: str,
-    domain_name: str,
     realm: str,
     pve_role: str,
     dom_cfg: dict[str, Any],
@@ -335,7 +294,7 @@ def _sync_realm_users_and_grant_acls(
         if short_u and short_u not in effective_users:
             effective_users.append(short_u)
 
-    for discovered_u in _discover_group_members_via_ns8(domain_name, dom_cfg, admin_groups):
+    for discovered_u in _discover_group_members_via_ldapclient(dom_cfg, admin_groups):
         short_u = discovered_u.split("@", 1)[0].strip()
         if short_u and short_u not in effective_users:
             effective_users.append(short_u)
@@ -577,7 +536,6 @@ def main() -> None:
 
     synced_admins, synced_groups = _sync_realm_users_and_grant_acls(
         module_id=module_id,
-        domain_name=domain,
         realm=realm,
         pve_role=pve_role,
         dom_cfg=dom_cfg,
