@@ -332,6 +332,9 @@ def test_systemd_service_no_pull_always_and_localhost_port_binding() -> None:
     assert "ZFS_DEVICE_ARGS" in joined_active, (
         "proxmox-ve.service must support conditional /dev/zfs passthrough via ZFS_DEVICE_ARGS"
     )
+    assert "modprobe" in joined_active and "fuse" in joined_active and "tun" in joined_active, (
+        "proxmox-ve.service must pre-load fuse and tun kernel modules via ExecStartPre modprobe"
+    )
 
 
 def test_restic_backup_excludes_raw_vm_disks() -> None:
@@ -438,6 +441,20 @@ def test_pve_container_runtime_units_and_scripts() -> None:
     assert "ns8-agent@pam" in apitoken_sh
     assert "ns8-api.token" in apitoken_sh
     assert "local-qcow2" in apitoken_sh
+
+    # pmxcfs FUSE mountpoint /etc/pve must be emptied/backed-up prior to mounting and not bind solely to dev lo
+    combined_pve_boot = pve_cf + "\n" + preinit_sh
+    assert "/etc/pve" in combined_pve_boot, "pve-container must prepare /etc/pve mountpoint for pmxcfs FUSE"
+    assert not re.search(r'ip\s+addr\s+add\s+"?\$\{?PVE_NODE_IP\}?/32"?\s+dev\s+lo\b', preinit_sh), (
+        "ns8-pve-preinit.sh must NOT bind PVE_NODE_IP to loopback 'dev lo' (breaks pmxcfs/corosync non-loopback check)"
+    )
+
+    # CI workflow must include live-boot pmxcfs & pvesh smoke gate before pushing images
+    ci_wf = (REPO_ROOT / ".github" / "workflows" / "build-images.yml").read_text(encoding="utf-8")
+    assert "/etc/pve" in ci_wf and "/access/domains" in ci_wf and "8006" in ci_wf, (
+        ".github/workflows/build-images.yml must include live-boot smoke test verifying /etc/pve mount, "
+        "pvesh create /access/domains, and https://127.0.0.1:8006"
+    )
 
 
 def test_ui_no_create_success_notification_and_i18n_complete() -> None:

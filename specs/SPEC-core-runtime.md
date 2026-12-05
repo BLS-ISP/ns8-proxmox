@@ -15,22 +15,23 @@ Provide a 1-click installable, privileged (`org.nethserver.rootfull="1"`) NethSe
 
 ### 2.1 Base Image & Packages (`pve-container/Containerfile`)
 - **Base:** `docker.io/library/debian:bookworm` configured for rootful Podman systemd execution (`STOPSIGNAL SIGRTMIN+3`, `ENTRYPOINT ["/sbin/init"]`).
-- **Repository:** Official Proxmox VE 8 Bookworm `pve-no-subscription` repository signed with `/etc/apt/trusted.gpg.d/proxmox-release-bookworm.gpg`. Enterprise Nag/repo files (`/etc/apt/sources.list.d/pve-enterprise.list`, `ceph.list`) are removed during image build so `apt-get update` works cleanly out of the box.
+- **Repository:** Official Proxmox VE 8 Bookworm `pve-no-subscription` repository signed with `/etc/apt/trusted.gpg.d/proxmox-release-bookworm.gpg`. Enterprise Nag/repo files (`/etc/apt/sources.list.d/pve-enterprise.list`, `ceph.list`) and any stray `/etc/corosync/corosync.conf` are removed during image build, and `/etc/pve` is sanitized to an empty `0750 root:www-data` directory so `pmxcfs` FUSE mounts cleanly on first boot.
+- **Container Systemd Hygiene:** Masks host-only units that block `network.target` or `local-fs.target` in containers (`ifupdown2-pre.service` `udevadm settle`, `systemd-udevd*`, `zfs-import-*`, `zfs-mount.service`, `systemd-sysctl.service`) and provides container-safe overrides for `networking.service`, `pve-cluster.service`, and `lxcfs.service`.
 - **Installed Userspace Stack (no nested kernel image):**
-  - `pve-manager`, `qemu-server`, `pve-container`, `pve-cluster`, `corosync`, `pve-firewall`, `proxmox-backup-client`, `novnc-pve`, `pve-xtermjs`, `zfsutils-linux` (userspace client tools), `lxc-pve`, `lxcfs`, `vzdump`, `iproute2`, `iptables`, `nftables`, `bridge-utils`, `sqlite3`, `jq`, `curl`, `socat`.
+  - `pve-manager`, `qemu-server`, `pve-container`, `pve-cluster`, `corosync`, `pve-firewall`, `proxmox-backup-client`, `novnc-pve`, `pve-xtermjs`, `zfsutils-linux` (userspace client tools), `lxc-pve`, `lxcfs`, `vzdump`, `ifupdown2`, `iproute2`, `iptables`, `nftables`, `bridge-utils`, `sqlite3`, `jq`, `curl`, `socat`, `fuse3`.
 
 ### 2.2 Pre-Init Stabilization (`ns8-pve-preinit.service` / `ns8-pve-preinit.sh`)
-- **Ordering:** `Before=pve-cluster.service corosync.service pvedaemon.service pveproxy.service` and `RequiredBy=pve-cluster.service`.
+- **Ordering:** `Before=network-pre.target network.target networking.service pve-cluster.service corosync.service pvedaemon.service pveproxy.service` and `RequiredBy=pve-cluster.service`.
 - **Responsibilities:**
   1. **Environment Extraction:** Reads `PVE_NODE_IP`, `PVE_HOSTNAME`, and `NODE_ID` from environment or `/proc/1/environ` (persisting `/etc/default/ns8-pve`), defaulting to `10.254.239.<NODE_ID>` and `pve-node<NODE_ID>`.
-  2. **Deterministic `pmxcfs` Hostname Mapping:** Writes `/etc/hostname`, binds `${PVE_NODE_IP}/32` to `lo` if not already assigned to an overlay interface, and rewrites `/etc/hosts` so `${PVE_NODE_IP}` deterministically resolves `${PVE_HOSTNAME}.proxmox.internal ${PVE_HOSTNAME}` (stripping ephemeral Podman/127.0.1.1 mappings for `${PVE_HOSTNAME}`). This guarantees `/etc/pve` (`pmxcfs` FUSE mount) never loses quorum when the container restarts.
+  2. **Deterministic Non-Loopback `pmxcfs` Identity & Pre-Mount Hygiene:** Writes `/etc/hostname`, binds `${PVE_NODE_IP}/32` onto a dedicated non-loopback virtual interface `ns8pve0` (never `lo`, satisfying `pmxcfs` and Corosync non-loopback checks), rewrites `/etc/hosts` so `${PVE_NODE_IP}` exclusively resolves `${PVE_HOSTNAME}.proxmox.internal ${PVE_HOSTNAME}` while preserving `host.containers.internal`, and guarantees `/etc/pve` is empty (`0750 root:www-data`) prior to `pmxcfs` mounting.
   3. **Default NAT Bridge (`vmbr0`):** Creates internal bridge `vmbr0` (`10.254.240.1/24`) if absent, writes `/etc/network/interfaces` so Proxmox UI displays `vmbr0`, enables `net.ipv4.ip_forward=1`, and installs an idempotent `iptables` / `nftables` `MASQUERADE` rule for `10.254.240.0/24`.
   4. **Rocky Linux 9 SELinux LXC Compatibility:** Writes `/usr/share/lxc/config/common.conf.d/99-ns8-unconfined.conf` setting `lxc.apparmor.profile = unconfined` so LXC guests start cleanly on SELinux hosts that lack kernel AppArmor.
 
 ### 2.3 API Token & Default Storage Bootstrap (`ns8-pve-apitoken.service` / `ns8-pve-apitoken.sh`)
 - **Ordering:** `After=pve-cluster.service pvedaemon.service pveproxy.service`.
 - **Responsibilities:**
-  1. Waits until `/etc/pve` is mounted and `pvesh get /version` responds.
+  1. Waits until `/etc/pve` FUSE (`mountpoint -q /etc/pve` and `/etc/pve/.version`) is online and `pvesh get /version` responds, then ensures node certs via `pvecm updatecerts --silent`.
   2. Idempotently creates user `ns8-agent@pam`, assigns role `Administrator` on `/`, creates non-privilege-separated API token `ns8-agent@pam!ns8` (`--privsep 0`), and writes `ns8-agent@pam!ns8=<secret>` to `/var/lib/pve-cluster/ns8-api.token` with `chmod 600`.
   3. Ensures directory storage `local-qcow2` (`/var/lib/vz`) exists with content types `images,iso,vztmpl,backup` so admins can immediately create snapshot-capable `qcow2` VMs and LXC containers without ZFS.
 
@@ -38,6 +39,7 @@ Provide a 1-click installable, privileged (`org.nethserver.rootfull="1"`) NethSe
 
 ## 3. Rootful NS8 Systemd Unit (`imageroot/systemd/system/proxmox-ve.service`)
 
+- Pre-loads `fuse` and `tun` kernel modules via `ExecStartPre=-/usr/sbin/modprobe fuse` and `ExecStartPre=-/usr/sbin/modprobe tun`.
 - Runs Podman with:
   - `--privileged`, `--security-opt label=disable` (for Rocky 9 SELinux compatibility), `--systemd=always`
   - `--pull=missing` (**never** `--pull=always`, preventing systemd `TimeoutStartSec` failures; image updates run in `imageroot/update-module.d/20pull_images`)
@@ -52,6 +54,7 @@ Provide a 1-click installable, privileged (`org.nethserver.rootfull="1"`) NethSe
 
 > **Mandatory NS8 Rules:**
 > - `imageroot/actions/get-status` **must never exist** (NS8 core provides `get-status`).
+> - Action inputs are read from `sys.stdin` JSON (`NethServer/ns8-core` `agent` API).
 > - Every Python step calling `agent.set_env(...)` **must** call `agent.dump_env()` before exiting or restarting services.
 
 ### 4.1 `create-module`
@@ -77,7 +80,7 @@ Provide a 1-click installable, privileged (`org.nethserver.rootfull="1"`) NethSe
   - `20configure`: Persists module environment variables and calls `agent.dump_env()`.
   - `30traefik`: Calls `traefik@node` `set-route` with `url: "https://127.0.0.1:${TCP_PORT}"` and `skip_cert_verify: true` (enabling HTTPS + WSS WebSockets for noVNC/xterm.js).
   - `40firewall`: Opens or closes host TCP port `8006/tcp` via NS8 `node:fwadm` (`add-public-service` / `remove-public-service`) matching `emergency_port_enabled`.
-  - `80start_services`: Restarts `proxmox-ve.service`.
+  - `80start_services`: Restarts `proxmox-ve.service` and waits for `/etc/pve/.version` readiness.
 
 ### 4.3 `get-configuration`
 - **Output (`validate-output.json`):**
@@ -105,7 +108,7 @@ Provide a 1-click installable, privileged (`org.nethserver.rootfull="1"`) NethSe
 
 ---
 
-## 5. Root NS8 Packaging (`Containerfile`)
+## 5. Root NS8 Packaging & Live-Boot CI Gate (`Containerfile`, `.github/workflows/build-images.yml`)
 
 - Multi-stage build (`alpine` builder -> `FROM scratch`) copying `/imageroot` and `/ui` (`ui/dist`), stripping `\r` (`sed -i 's/\r$//'`), and setting executable bits on `/imageroot/actions/*/[0-9]*`, `/imageroot/update-module.d/*`, and `/imageroot/bin/*`.
 - Mandatory labels:
@@ -114,3 +117,4 @@ Provide a 1-click installable, privileged (`org.nethserver.rootfull="1"`) NethSe
   - `org.nethserver.tcp-ports-demand="1"`
   - `org.nethserver.authorizations="traefik@node:routeadm node:fwadm cluster:accountconsumer"`
   - `org.nethserver.images="ghcr.io/bls-isp/proxmox-ve:latest"`
+- **Live-Boot CI Smoke Gate:** Before publishing OCI images to GHCR, `.github/workflows/build-images.yml` boots `proxmox-ve` in rootful Podman (`--privileged --systemd=always --device=/dev/fuse --device=/dev/net/tun`) and asserts `mountpoint -q /etc/pve`, `test -f /etc/pve/.version`, `pvesh get /version`, `pvesh create /access/domains`, and HTTP 200 on `https://127.0.0.1:8006/`.

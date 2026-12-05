@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 
 def _is_truthy_env(val: str | None) -> bool:
     return str(val or "").strip().lower() in ("1", "true", "yes", "on")
@@ -225,9 +227,32 @@ def test_sync_user_domain_registers_and_removes_ns8_ad_realm(ns8_harness) -> Non
     assert out_enable["type"] in ("ad", "ldap")
     realm_name = out_enable["realm"]
     assert realm_name, "Expected non-empty Proxmox realm identifier"
-    assert any(d.get("realm") == realm_name for d in ns8_harness.pve_domains), (
+    matching_domains = [d for d in ns8_harness.pve_domains if d.get("realm") == realm_name]
+    assert matching_domains, (
         f"Expected realm {realm_name!r} to be created in Proxmox /access/domains, got {ns8_harness.pve_domains}"
     )
+    created_realm = matching_domains[0]
+    # Inside rootful Podman bridge container, 127.0.0.1 is the container itself, not the NS8 host!
+    assert created_realm.get("server1") != "127.0.0.1" or bool(created_realm.get("server2")), (
+        f"Proxmox realm must reach NS8 host ldapproxy/AD from rootful container (not 127.0.0.1 alone): {created_realm}"
+    )
+
+    # Verify agent.bind_user_domains([domain]) was invoked BEFORE Ldapproxy().get_domain(domain)
+    bind_indices = [
+        idx
+        for idx, (etype, payload) in enumerate(ns8_harness.events)
+        if etype == "tasks.run" and isinstance(payload, dict) and payload.get("action") == "bind-user-domains"
+    ]
+    get_dom_indices = [
+        idx
+        for idx, (etype, payload) in enumerate(ns8_harness.events)
+        if etype == "ldapproxy.get_domain" and payload == "ad.example.org"
+    ]
+    assert bind_indices, "sync-user-domain must call agent.bind_user_domains([domain])"
+    if get_dom_indices:
+        assert bind_indices[0] < get_dom_indices[0], (
+            "agent.bind_user_domains([domain]) MUST be called BEFORE Ldapproxy().get_domain(domain)!"
+        )
 
     # Disable realm sync -> removes realm cleanly
     res_disable = ns8_harness.run_action(
@@ -243,6 +268,82 @@ def test_sync_user_domain_registers_and_removes_ns8_ad_realm(ns8_harness) -> Non
     assert not any(d.get("realm") == realm_name for d in ns8_harness.pve_domains), (
         f"Expected realm {realm_name!r} to be removed from Proxmox /access/domains when enable=False"
     )
+    assert ns8_harness.bound_user_domains == []
+
+
+def test_sync_user_domain_unknown_domain_exits_2_without_binding(ns8_harness) -> None:
+    """Unknown NS8 user domain must fail validation with exit code 2 without binding the bogus domain."""
+    ns8_harness.seed_env(MODULE_ID="proxmox1", PVE_NODE_IP="10.254.239.1", PVE_HOSTNAME="pve-node1")
+
+    res = ns8_harness.run_action(
+        "sync-user-domain",
+        input_data={"domain": "nonexistent.example.org", "enable": True, "default_realm": False},
+    )
+    assert res.exit_code == 2, f"Expected exit code 2 for unknown domain, got {res.exit_code}"
+    assert "validation-failed" in ns8_harness.status_history
+    assert ns8_harness.bound_user_domains == [], "Unknown domain must NOT be bound via bind_user_domains!"
+
+
+def test_ldapproxy_mock_rejects_unbound_get_domain(ns8_harness) -> None:
+    """Self-test ensuring StrictNS8Module Ldapproxy.get_domain fails if domain was not bound first."""
+    import agent
+    import agent.ldapproxy
+
+    with pytest.raises(AssertionError, match="BEFORE Ldapproxy\\(\\)\\.get_domain"):
+        agent.ldapproxy.Ldapproxy().get_domain("ad.example.org")
+
+    # Even if get_domains_list() was called on an older Ldapproxy instance before binding,
+    # reusing that stale instance must fail while a fresh Ldapproxy() after binding succeeds:
+    stale_lp = agent.ldapproxy.Ldapproxy()
+    assert "ad.example.org" in stale_lp.get_domains_list()
+    agent.bind_user_domains(["ad.example.org"])
+
+    with pytest.raises(AssertionError, match="BEFORE Ldapproxy"):
+        stale_lp.get_domain("ad.example.org")
+
+    fresh_lp = agent.ldapproxy.Ldapproxy()
+    dom = fresh_lp.get_domain("ad.example.org")
+    assert isinstance(dom, dict) and dom["schema"] == "ad"
+
+
+def test_pve_api_retries_transient_cfs_lock_pmxcfs_not_online(ns8_harness) -> None:
+    """pve_api must retry with backoff when pvesh hits transient 'pve cluster filesystem not online'."""
+    import pve_api
+
+    attempts = {"count": 0}
+
+    def flaky_create_domain(cmd: list[str]) -> tuple[int, str, str]:
+        attempts["count"] += 1
+        if attempts["count"] <= 2:
+            return (
+                2,
+                "",
+                "add auth server failed: cfs-lock 'file-domains_cfg' error: pve cluster filesystem not online.\n",
+            )
+        return 0, json.dumps({"realm": "ad.example.org", "type": "ad"}), ""
+
+    ns8_harness.pvesh_custom[("create", "/access/domains")] = flaky_create_domain
+    ns8_harness.sleep_calls.clear()
+
+    result = pve_api.pvesh_create(
+        "/access/domains",
+        params={"realm": "ad.example.org", "type": "ad", "server1": "10.88.0.1", "domain": "ad.example.org"},
+    )
+    assert attempts["count"] == 3, f"Expected 3 attempts (2 retries + 1 success), got {attempts['count']}"
+    assert len(ns8_harness.sleep_calls) >= 2, "Expected backoff sleep calls between cfs-lock retries"
+    assert isinstance(result, dict) and result.get("realm") == "ad.example.org"
+
+    # Persistent failure past max retries must still raise PveApiError
+    ns8_harness.pvesh_custom[("create", "/access/domains")] = lambda _cmd: (
+        2,
+        "",
+        "add auth server failed: cfs-lock 'file-domains_cfg' error: pve cluster filesystem not online.\n",
+    )
+    with pytest.raises(pve_api.PveApiError, match="pve cluster filesystem not online"):
+        pve_api.pvesh_create(
+            "/access/domains",
+            params={"realm": "ad.example.org", "type": "ad", "server1": "10.88.0.1", "domain": "ad.example.org"},
+        )
 
 
 def test_restore_module_preserves_config_and_recomputes_node_identity(ns8_harness) -> None:

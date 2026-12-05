@@ -1,8 +1,8 @@
 [Unit]
 Description=NethServer 8 Proxmox VE Pre-Initialization (Deterministic pmxcfs IP, NAT vmbr0, SELinux LXC)
 DefaultDependencies=no
-After=local-fs.target systemd-sysctl.service
-Before=network-pre.target networking.service pve-cluster.service corosync.service pvedaemon.service pveproxy.service pvestatd.service
+After=local-fs.target
+Before=network-pre.target network.target networking.service pve-cluster.service corosync.service rrdcached.service pvedaemon.service pveproxy.service pvestatd.service
 RequiredBy=pve-cluster.service
 
 [Service]

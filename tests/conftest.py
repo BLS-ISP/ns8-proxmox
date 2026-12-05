@@ -30,6 +30,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 import types
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -403,6 +404,7 @@ class NS8MockHarness:
 
         # Subprocess & Host state
         self.subprocess_calls: list[list[str]] = []
+        self.sleep_calls: list[float] = []
         self.custom_cmd_handlers: dict[str, Callable[[list[str]], subprocess.CompletedProcess]] = {}
 
         # PVE virtual container state
@@ -1072,18 +1074,36 @@ class NS8MockHarness:
             results = tasks_runp(tasks, **kwargs)
             return sum(1 for r in results if r.get("exit_code", 0) != 0)
 
-        # --- agent.ldapproxy (ONLY Ldapproxy exists upstream!) ---
+        # --- agent.ldapproxy (ONLY Ldapproxy exists upstream, enforcing bind_user_domains before get_domain!) ---
         class Ldapproxy:
             def __init__(self, node_id: int | str | None = None) -> None:
                 if node_id is None:
                     node_id = os.environ.get("NODE_ID", "1")
                 self.node_id = int(node_id)
+                self.domains: dict[str, dict[str, Any]] | None = None
+                self.bound_domain_list: list[str] = []
+
+            def _load_domains(self) -> dict[str, dict[str, Any]]:
+                # Mirrors upstream NethServer/ns8-core agent/ldapproxy.py: snapshots bound_domain_list when loaded!
+                self.bound_domain_list = list(harness.bound_user_domains)
+                return {k: dict(v) for k, v in harness.ldap_domains.items()}
 
             def get_domains_list(self) -> list[str]:
-                return list(harness.ldap_domains.keys())
+                if self.domains is None:
+                    self.domains = self._load_domains()
+                return list(self.domains.keys())
 
             def get_domain(self, domain: str) -> dict[str, Any] | None:
-                dom = harness.ldap_domains.get(domain)
+                if self.domains is None:
+                    self.domains = self._load_domains()
+                harness.events.append(("ldapproxy.get_domain", domain))
+                if "MODULE_ID" in os.environ and domain in self.domains and domain not in self.bound_domain_list:
+                    raise AssertionError(
+                        f"<4>agent.ldapproxy: domain {domain} should not be used by "
+                        f"{os.getenv('MODULE_ID')}. Invoke agent.bind_user_domains("
+                        f"{self.bound_domain_list + [domain]!r}) BEFORE Ldapproxy().get_domain({domain!r})!"
+                    )
+                dom = self.domains.get(domain)
                 if dom is None:
                     return None
                 schema = dom["schema"]
@@ -1308,12 +1328,37 @@ class NS8MockHarness:
                 if inner_prog == "pvesm":
                     return self._handle_pvesm(inner)
             return (0, "", "") if self.pve_container_running else (125, "", "Error: container not running\n")
+        if sub == "network":
+            if "inspect" in cmd:
+                return (
+                    0,
+                    json.dumps([{"name": "podman", "subnets": [{"subnet": "10.88.0.0/16", "gateway": "10.88.0.1"}]}]),
+                    "",
+                )
+            return 0, "", ""
         if sub == "inspect":
             if not self.pve_container_running:
                 return 1, "[]\n", "Error: no such container\n"
             if "-f" in cmd or "--format" in cmd:
+                fmt_idx = cmd.index("-f") if "-f" in cmd else cmd.index("--format")
+                fmt_str = cmd[fmt_idx + 1] if fmt_idx + 1 < len(cmd) else ""
+                if "Gateway" in fmt_str:
+                    return 0, "10.88.0.1\n", ""
+                if "Pid" in fmt_str:
+                    return 0, "4242\n", ""
                 return 0, "true\n", ""
-            return 0, json.dumps([{"State": {"Running": True, "Status": "running"}}]), ""
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "State": {"Running": True, "Status": "running", "Pid": 4242},
+                            "NetworkSettings": {"Gateway": "10.88.0.1"},
+                        }
+                    ]
+                ),
+                "",
+            )
         if sub == "ps":
             mod_id = os.environ.get("MODULE_ID", "proxmox1")
             out = f"{mod_id}-pve\n" if self.pve_container_running else ""
@@ -1826,6 +1871,7 @@ class NS8MockHarness:
         self.monkeypatch.setattr(subprocess, "check_call", fake_check_call)
         self.monkeypatch.setattr(subprocess, "call", fake_call)
         self.monkeypatch.setattr(subprocess, "Popen", FakePopen)
+        self.monkeypatch.setattr(time, "sleep", lambda secs: harness.sleep_calls.append(float(secs)))
 
         orig_which = shutil.which
 

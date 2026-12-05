@@ -31,8 +31,9 @@ RUN apt-get update && \
         locales && \
     rm -rf /var/lib/apt/lists/*
 
-# 2. Configure official Proxmox VE 8 (Bookworm) No-Subscription repository
-#    and prevent service auto-start / live network reloads during OCI image build
+# 2. Configure official Proxmox VE 8 (Bookworm) No-Subscription repository,
+#    prevent service auto-start during OCI image build, and sanitize /etc/pve + /etc/corosync
+#    so pmxcfs FUSE mounts cleanly in standalone quorate mode on first boot.
 RUN curl -fsSL https://enterprise.proxmox.com/debian/proxmox-release-bookworm.gpg \
         -o /etc/apt/trusted.gpg.d/proxmox-release-bookworm.gpg && \
     chmod 0644 /etc/apt/trusted.gpg.d/proxmox-release-bookworm.gpg && \
@@ -68,28 +69,85 @@ RUN curl -fsSL https://enterprise.proxmox.com/debian/proxmox-release-bookworm.gp
         zfsutils-linux && \
     rm -f /proxmox_install_mode \
           /usr/sbin/policy-rc.d \
+          /etc/corosync/corosync.conf \
           /etc/apt/sources.list.d/pve-enterprise.list \
-          /etc/apt/sources.list.d/ceph.list && \
+          /etc/apt/sources.list.d/pve-enterprise.sources \
+          /etc/apt/sources.list.d/ceph.list \
+          /etc/apt/sources.list.d/ceph.sources && \
+    rm -rf /etc/pve && \
+    mkdir -p /etc/pve && \
+    chown root:www-data /etc/pve && \
+    chmod 0750 /etc/pve && \
+    grep -q '^user_allow_other' /etc/fuse.conf 2>/dev/null || echo 'user_allow_other' >> /etc/fuse.conf && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-# 3. Mask host-hardware systemd units that must not run inside a rootful container
+# 3. Mask host-hardware / udev / ZFS-boot systemd units that block network.target or local-fs.target
+#    inside a rootful container (notably ifupdown2-pre.service udevadm settle 180s timeout),
+#    and provide container-safe overrides for networking.service, pve-cluster.service, and lxcfs.service.
 RUN systemctl mask \
         systemd-remount-fs.service \
         dev-hugepages.mount \
         sys-kernel-config.mount \
         sys-kernel-debug.mount \
         sys-fs-fuse-connections.mount \
+        systemd-sysctl.service \
         systemd-udevd.service \
         systemd-udevd-control.socket \
         systemd-udevd-kernel.socket \
+        systemd-udev-trigger.service \
+        systemd-udev-settle.service \
+        ifupdown2-pre.service \
         systemd-modules-load.service \
+        zfs-import-cache.service \
+        zfs-import-scan.service \
+        zfs-load-module.service \
+        zfs-mount.service \
+        zfs-share.service \
+        zfs-zed.service \
+        open-iscsi.service \
+        iscsid.service \
         getty@tty1.service \
-        console-getty.service
+        console-getty.service \
+        pve-daily-update.timer && \
+    printf '%s\n' \
+        '[Unit]' \
+        'Description=Container Network Initialization (NS8 Proxmox VE)' \
+        'DefaultDependencies=no' \
+        'After=local-fs.target ns8-pve-preinit.service' \
+        'Before=network.target network-online.target shutdown.target' \
+        'Wants=network.target' \
+        '' \
+        '[Service]' \
+        'Type=oneshot' \
+        'RemainAfterExit=yes' \
+        'ExecStart=/bin/true' \
+        'ExecReload=/bin/true' \
+        'ExecStop=/bin/true' \
+        '' \
+        '[Install]' \
+        'WantedBy=multi-user.target network-online.target' \
+        > /etc/systemd/system/networking.service && \
+    mkdir -p \
+        /etc/systemd/system/pve-cluster.service.d \
+        /etc/systemd/system/lxcfs.service.d && \
+    printf '%s\n' \
+        '[Unit]' \
+        'ConditionVirtualization=' \
+        'Requires=ns8-pve-preinit.service' \
+        'After=ns8-pve-preinit.service' \
+        > /etc/systemd/system/pve-cluster.service.d/ns8-container.conf && \
+    printf '%s\n' \
+        '[Unit]' \
+        'ConditionVirtualization=' \
+        > /etc/systemd/system/lxcfs.service.d/ns8-container.conf
 
 # 4. Pre-create persistent mountpoint directories and LXC SELinux compatibility snippet
 RUN mkdir -p \
         /var/lib/pve-cluster \
+        /var/lib/pve-cluster/backup \
+        /var/lib/rrdcached/db \
+        /var/lib/rrdcached/journal \
         /var/lib/vz/images \
         /var/lib/vz/template/iso \
         /var/lib/vz/template/cache \
@@ -97,6 +155,8 @@ RUN mkdir -p \
         /var/lib/vz/snippets \
         /etc/network/interfaces.d \
         /usr/share/lxc/config/common.conf.d && \
+    chmod 0750 /var/lib/pve-cluster && \
+    chmod 0700 /var/lib/pve-cluster/backup && \
     printf '# NS8 Rocky Linux 9 / SELinux host compatibility for LXC guests\nlxc.apparmor.profile = unconfined\n' \
         > /usr/share/lxc/config/common.conf.d/99-ns8-unconfined.conf
 
@@ -117,7 +177,15 @@ RUN sed -i 's/\r$//' \
     chmod 0644 \
         /etc/systemd/system/ns8-pve-preinit.service \
         /etc/systemd/system/ns8-pve-apitoken.service && \
-    systemctl enable ns8-pve-preinit.service ns8-pve-apitoken.service
+    systemctl enable \
+        ns8-pve-preinit.service \
+        networking.service \
+        pve-cluster.service \
+        pvedaemon.service \
+        pveproxy.service \
+        pvestatd.service \
+        pvescheduler.service \
+        ns8-pve-apitoken.service
 
 EXPOSE 8006
 

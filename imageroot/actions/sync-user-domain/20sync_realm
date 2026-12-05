@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 from typing import Any
 
@@ -36,25 +38,136 @@ def _sanitize_realm_id(domain: str) -> str:
     return cleaned
 
 
-def _discover_ns8_domain(domain_name: str) -> dict[str, Any]:
-    lp = agent.ldapproxy.Ldapproxy()
-    info = lp.get_domain(domain_name)
-    if isinstance(info, dict) and info.get("schema"):
-        return info
+def _is_valid_non_loopback_ip(raw_ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(raw_ip.strip())
+    except ValueError:
+        return False
+    return not (addr.is_loopback or addr.is_unspecified or addr.is_multicast)
 
-    # Fallback via NS8 cluster list-user-domains task if needed
+
+def _resolve_container_reachable_servers(
+    raw_host: str,
+    module_id: str,
+    node_id: str,
+) -> tuple[str, str | None]:
+    """Resolve `ldapproxy` host endpoints reachable from inside rootful Podman container `${MODULE_ID}-pve`.
+
+    `agent.ldapproxy.Ldapproxy.get_domain()` returns `host='127.0.0.1'` on the NS8 host, while
+    `ns8-ldapproxy` listens on `0.0.0.0:<listen_port>` (`--network=host`). Inside a rootful Podman
+    bridge container (`proxmox1-pve`), `127.0.0.1` refers to the container's own loopback rather
+    than the NS8 host. Both the Podman bridge gateway (typically `10.88.0.1`) and the NS8 node's
+    WireGuard `wg0` IP (`10.5.4.<NODE_ID>`) belong to NS8's `trusted` firewalld zone and reach
+    the host's `0.0.0.0:<listen_port>` `ldapproxy` listener directly.
+    """
+    cleaned = raw_host.strip()
+    if cleaned and cleaned.lower() not in ("127.0.0.1", "localhost", "::1"):
+        return cleaned, None
+
+    candidates: list[str] = []
+
+    def _add(cand: str | None) -> None:
+        if not cand:
+            return
+        for token in cand.split():
+            tok = token.strip()
+            if _is_valid_non_loopback_ip(tok) and tok not in candidates:
+                candidates.append(tok)
+
+    ctr_name = pve_api.get_container_name(module_id)
+
+    # 1. Inspect container's Podman bridge gateway IP (e.g. 10.88.0.1 on rootful Podman)
+    for fmt in (
+        "{{.NetworkSettings.Gateway}}",
+        "{{range .NetworkSettings.Networks}}{{.Gateway}} {{end}}",
+    ):
+        try:
+            cp = subprocess.run(
+                ["podman", "inspect", "-f", fmt, ctr_name],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if cp.returncode == 0 and cp.stdout:
+                _add(cp.stdout)
+        except OSError:
+            pass
+
+    # 2. Check host podman0 / cni-podman0 bridge interface IPv4
+    for br_dev in ("podman0", "cni-podman0"):
+        try:
+            cp_br = subprocess.run(
+                ["ip", "-4", "-j", "addr", "show", br_dev],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if cp_br.returncode == 0 and cp_br.stdout.strip():
+                ifaces = json.loads(cp_br.stdout)
+                for iface in ifaces if isinstance(ifaces, list) else []:
+                    for ai in iface.get("addr_info", []) if isinstance(iface, dict) else []:
+                        if isinstance(ai, dict) and ai.get("local"):
+                            _add(str(ai["local"]))
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    # 3. Check NS8 node's WireGuard wg0 IP from Redis (`node/<NODE_ID>/vpn` -> `10.5.4.<NODE_ID>`)
+    try:
+        rdb = agent.redis_connect()
+        wg_ip = rdb.hget(f"node/{node_id}/vpn", "ip_address")
+        if wg_ip:
+            _add(str(wg_ip))
+    except Exception:
+        pass
+
+    if not candidates:
+        return "host.containers.internal", None
+
+    server1 = candidates[0]
+    server2 = candidates[1] if len(candidates) > 1 else None
+    return server1, server2
+
+
+def _domain_exists_in_ns8(domain_name: str) -> tuple[bool, dict[str, Any] | None]:
+    """Verify `domain_name` exists in NS8 BEFORE calling `agent.bind_user_domains`."""
+    lp_probe = agent.ldapproxy.Ldapproxy()
+    known_domains = lp_probe.get_domains_list()
+    if isinstance(known_domains, list) and domain_name in known_domains:
+        return True, None
+
     res = agent.tasks.run(agent_id="cluster", action="list-user-domains", data={})
     domains = (res or {}).get("output", {}).get("domains", [])
     for dom in domains:
         if isinstance(dom, dict) and dom.get("name") == domain_name:
-            return dom
+            return True, dom
 
-    raise KeyError(f"NS8 user domain {domain_name!r} was not found")
+    return False, None
+
+
+def _bind_and_load_ns8_domain(domain_name: str) -> dict[str, Any]:
+    """Verify domain exists, bind module via `agent.bind_user_domains([domain_name])`, then load config."""
+    exists, cluster_fallback = _domain_exists_in_ns8(domain_name)
+    if not exists:
+        raise KeyError(f"NS8 user domain {domain_name!r} was not found")
+
+    # Bind BEFORE instantiating a fresh Ldapproxy() and calling get_domain() so NS8 emits zero warnings
+    agent.bind_user_domains([domain_name])
+
+    lp = agent.ldapproxy.Ldapproxy()
+    info = lp.get_domain(domain_name)
+    if isinstance(info, dict) and info.get("schema"):
+        return info
+    if cluster_fallback is not None:
+        return cluster_fallback
+
+    agent.bind_user_domains([])
+    raise KeyError(f"NS8 user domain {domain_name!r} configuration could not be loaded")
 
 
 def main() -> None:
     data = _read_stdin_json()
     module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
+    node_id = os.environ.get("NODE_ID", "1").strip() or "1"
 
     domain = str(data.get("domain") or os.environ.get("USER_DOMAIN") or "").strip()
     enable = bool(data.get("enable", False))
@@ -101,12 +214,15 @@ def main() -> None:
         agent.set_env("PVE_REALM", "")
         agent.dump_env()
 
-        json.dump({"status": "ok", "realm": realm, "type": realm_type if realm_type in ("ad", "ldap") else "ad"}, sys.stdout)
+        json.dump(
+            {"status": "ok", "realm": realm, "type": realm_type if realm_type in ("ad", "ldap") else "ad"},
+            sys.stdout,
+        )
         sys.stdout.write("\n")
         return
 
     try:
-        dom_cfg = _discover_ns8_domain(domain)
+        dom_cfg = _bind_and_load_ns8_domain(domain)
     except KeyError:
         agent.set_status("validation-failed")
         json.dump(
@@ -118,22 +234,26 @@ def main() -> None:
     schema = str(dom_cfg.get("schema") or "ad").strip().lower()
     realm_type = "ad" if schema == "ad" else "ldap"
 
-    host = str(dom_cfg.get("host") or "127.0.0.1").strip()
-    port = int(dom_cfg.get("port") or (636 if dom_cfg.get("tls") else 389))
+    raw_host = str(dom_cfg.get("host") or "127.0.0.1").strip()
+    is_local_ldapproxy = raw_host.lower() in ("127.0.0.1", "localhost", "::1")
+    server1, server2 = _resolve_container_reachable_servers(raw_host, module_id, node_id)
+
+    # ns8-ldapproxy terminates upstream LDAPS and exposes plain LDAP on its local stream port
+    use_tls = False if is_local_ldapproxy else bool(dom_cfg.get("tls", False))
+    port = int(dom_cfg.get("port") or (636 if use_tls else 389))
     base_dn = str(dom_cfg.get("user_dn") or dom_cfg.get("base_dn") or "").strip()
     bind_dn = str(dom_cfg.get("bind_dn") or "").strip()
     bind_password = str(dom_cfg.get("bind_password") or "")
-    use_tls = bool(dom_cfg.get("tls", False))
 
     params: dict[str, Any] = {
-        "server1": host,
+        "server1": server1,
         "port": port,
         "default": default_realm,
         "secure": use_tls,
         "comment": f"Managed by NS8 ns8-proxmox ({domain})",
     }
-    if host in ("127.0.0.1", "localhost"):
-        params["server2"] = "host.containers.internal"
+    if server2:
+        params["server2"] = server2
 
     if realm_type == "ad":
         params["domain"] = domain
@@ -157,8 +277,6 @@ def main() -> None:
     else:
         create_params = {"realm": realm, "type": realm_type, **params}
         pve_api.pvesh_create("/access/domains", params=create_params, module_id=module_id)
-
-    agent.bind_user_domains([domain])
 
     agent.set_env("USER_DOMAIN", domain)
     agent.set_env("AD_SYNC_ENABLED", "True")

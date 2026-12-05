@@ -2,8 +2,8 @@
 """Proxmox VE CLI API helper for NethServer 8 (ns8-proxmox).
 
 Executes `podman exec ${MODULE_ID}-pve pvesh <get|create|set|delete> <path> ... --output-format json`
-with graceful handling when the Proxmox VE container is starting, stopped, or running in mock/test
-environments.
+with exponential retry-with-backoff when `pmxcfs` (`/etc/pve` cluster filesystem) is still coming
+online during container startup, and graceful handling in stopped or mock/test environments.
 """
 
 from __future__ import annotations
@@ -13,7 +13,18 @@ import json
 import os
 import subprocess
 import sys
+import time
 from typing import Any
+
+DEFAULT_CFS_MAX_RETRIES = 6
+DEFAULT_CFS_INITIAL_BACKOFF_SEC = 0.25
+DEFAULT_CFS_MAX_BACKOFF_SEC = 2.0
+
+TRANSIENT_CFS_ERROR_MARKERS = (
+    "pve cluster filesystem not online",
+    "cfs-lock",
+    "ipcc_send_rec",
+)
 
 
 class PveApiError(RuntimeError):
@@ -33,6 +44,40 @@ def get_module_id(module_id: str | None = None) -> str:
 def get_container_name(module_id: str | None = None) -> str:
     """Return deterministic Podman container name `${MODULE_ID}-pve`."""
     return f"{get_module_id(module_id)}-pve"
+
+
+def is_transient_cfs_error(error_text: str) -> bool:
+    """Return True if `pvesh` failed due to transient `pmxcfs` warm-up (`cfs-lock` / not online)."""
+    lower = (error_text or "").lower()
+    return any(marker in lower for marker in TRANSIENT_CFS_ERROR_MARKERS)
+
+
+def wait_for_pmxcfs_online(
+    module_id: str | None = None,
+    *,
+    timeout_sec: float = 45.0,
+    poll_interval_sec: float = 1.0,
+) -> bool:
+    """Wait up to `timeout_sec` for `/etc/pve/.version` (`pmxcfs` FUSE mount) inside `${MODULE_ID}-pve`."""
+    ctr = get_container_name(module_id)
+    deadline = time.monotonic() + max(0.0, timeout_sec)
+    while True:
+        try:
+            cp = subprocess.run(
+                ["podman", "exec", ctr, "test", "-f", "/etc/pve/.version"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if cp.returncode == 0:
+                return True
+        except OSError:
+            return False
+
+        now = time.monotonic()
+        if now >= deadline:
+            return False
+        time.sleep(min(poll_interval_sec, max(0.05, deadline - now)))
 
 
 def _serialize_param_value(val: Any) -> str:
@@ -100,7 +145,7 @@ def is_container_running(module_id: str | None = None) -> bool:
 
     # Fallback check via pvesh /version if `podman inspect` output format is simplified
     try:
-        pvesh_get("/version", module_id=module_id)
+        pvesh_get("/version", module_id=module_id, max_retries=0)
         return True
     except PveApiError:
         return False
@@ -114,23 +159,53 @@ def request(
     module_id: str | None = None,
     default: Any = None,
     raise_on_error: bool = True,
+    max_retries: int | None = None,
+    initial_backoff_sec: float = DEFAULT_CFS_INITIAL_BACKOFF_SEC,
+    max_backoff_sec: float = DEFAULT_CFS_MAX_BACKOFF_SEC,
 ) -> Any:
-    """Execute a `pvesh` API request inside `${MODULE_ID}-pve` and decode its JSON response."""
-    cmd = build_pvesh_args(verb, api_path, params=params, module_id=module_id)
-    try:
-        cp = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError as exc:
-        if raise_on_error:
-            raise PveApiError(f"Failed to execute podman/pvesh: {exc}", returncode=127, stderr=str(exc)) from exc
-        return default
+    """Execute a `pvesh` API request inside `${MODULE_ID}-pve` and decode its JSON response.
 
-    if cp.returncode != 0:
+    Automatically retries with exponential backoff when `pvesh` encounters a transient
+    `pmxcfs` warm-up error (`pve cluster filesystem not online` / `cfs-lock`).
+    """
+    if max_retries is None:
+        try:
+            retries = int(os.environ.get("PVE_API_MAX_RETRIES", str(DEFAULT_CFS_MAX_RETRIES)))
+        except ValueError:
+            retries = DEFAULT_CFS_MAX_RETRIES
+    else:
+        retries = max(0, int(max_retries))
+
+    cmd = build_pvesh_args(verb, api_path, params=params, module_id=module_id)
+    attempt = 0
+
+    while True:
+        try:
+            cp = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as exc:
+            if raise_on_error:
+                raise PveApiError(
+                    f"Failed to execute podman/pvesh: {exc}",
+                    returncode=127,
+                    stderr=str(exc),
+                ) from exc
+            return default
+
+        if cp.returncode == 0:
+            break
+
         err_text = (cp.stderr or cp.stdout or "").strip()
+        if cp.returncode != 125 and attempt < retries and is_transient_cfs_error(err_text):
+            delay = min(max_backoff_sec, initial_backoff_sec * (2**attempt))
+            attempt += 1
+            time.sleep(delay)
+            continue
+
         if raise_on_error:
             raise PveApiError(
                 f"pvesh {verb} {api_path} failed (rc={cp.returncode}): {err_text}",
@@ -157,6 +232,7 @@ def pvesh_get(
     module_id: str | None = None,
     default: Any = None,
     raise_on_error: bool = True,
+    max_retries: int | None = None,
 ) -> Any:
     return request(
         "get",
@@ -165,6 +241,7 @@ def pvesh_get(
         module_id=module_id,
         default=default,
         raise_on_error=raise_on_error,
+        max_retries=max_retries,
     )
 
 
@@ -174,6 +251,7 @@ def pvesh_create(
     *,
     module_id: str | None = None,
     raise_on_error: bool = True,
+    max_retries: int | None = None,
 ) -> Any:
     return request(
         "create",
@@ -181,6 +259,7 @@ def pvesh_create(
         params=params,
         module_id=module_id,
         raise_on_error=raise_on_error,
+        max_retries=max_retries,
     )
 
 
@@ -190,6 +269,7 @@ def pvesh_set(
     *,
     module_id: str | None = None,
     raise_on_error: bool = True,
+    max_retries: int | None = None,
 ) -> Any:
     return request(
         "set",
@@ -197,6 +277,7 @@ def pvesh_set(
         params=params,
         module_id=module_id,
         raise_on_error=raise_on_error,
+        max_retries=max_retries,
     )
 
 
@@ -206,6 +287,7 @@ def pvesh_delete(
     *,
     module_id: str | None = None,
     raise_on_error: bool = True,
+    max_retries: int | None = None,
 ) -> Any:
     return request(
         "delete",
@@ -213,6 +295,7 @@ def pvesh_delete(
         params=params,
         module_id=module_id,
         raise_on_error=raise_on_error,
+        max_retries=max_retries,
     )
 
 
@@ -256,6 +339,9 @@ class PveApi:
 
     def is_running(self) -> bool:
         return is_container_running(self.module_id)
+
+    def wait_ready(self, timeout_sec: float = 45.0) -> bool:
+        return wait_for_pmxcfs_online(self.module_id, timeout_sec=timeout_sec)
 
     def get(self, api_path: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
         return pvesh_get(api_path, params=params, module_id=self.module_id, **kwargs)

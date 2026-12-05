@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # ns8-pve-apitoken.sh
 # Runs inside the Proxmox VE container AFTER pve-cluster.service and pvedaemon.service:
-# 1. Waits for pmxcfs (/etc/pve) and pvedaemon API readiness.
-# 2. Idempotently provisions dedicated API user & token `ns8-agent@pam!ns8` with
+# 1. Waits for pmxcfs FUSE (/etc/pve + /etc/pve/.version) and pvedaemon API readiness.
+# 2. Ensures node TLS certificates & auth keys are initialized (`pvecm updatecerts`).
+# 3. Idempotently provisions dedicated API user & token `ns8-agent@pam!ns8` with
 #    `Administrator` role on `/` and writes secret to `/var/lib/pve-cluster/ns8-api.token` (0600).
-# 3. Ensures default `local-qcow2` directory storage (`/var/lib/vz`) supporting
+# 4. Ensures default `local-qcow2` directory storage (`/var/lib/vz`) supporting
 #    `images,iso,vztmpl,backup` for snapshot-capable qcow2 VMs and LXC templates.
 
-set -euo pipefail
+set -eu
 
 API_USER="ns8-agent@pam"
 API_TOKEN_NAME="ns8"
@@ -21,19 +22,23 @@ log() {
     echo "[ns8-pve-apitoken] $*"
 }
 
-# 1. Wait for pmxcfs and pvedaemon readiness
+# 1. Wait for pmxcfs FUSE mount (/etc/pve/.version) and Proxmox API readiness
 MAX_WAIT=90
 elapsed=0
-until [[ -d /etc/pve/nodes ]] && pvesh get /version --output-format json >/dev/null 2>&1; do
+until mountpoint -q /etc/pve 2>/dev/null \
+      && [[ -f /etc/pve/.version ]] \
+      && [[ -d /etc/pve/nodes ]] \
+      && pvesh get /version --output-format json >/dev/null 2>&1; do
     if (( elapsed >= MAX_WAIT )); then
-        log "ERROR: Timed out after ${MAX_WAIT}s waiting for pve-cluster and pvedaemon."
+        log "ERROR: Timed out after ${MAX_WAIT}s waiting for pmxcfs (/etc/pve) and pvedaemon."
         exit 1
     fi
     sleep 2
     elapsed=$(( elapsed + 2 ))
 done
 
-log "Proxmox API is ready; ensuring NS8 control-plane credentials and default storage."
+log "pmxcfs (/etc/pve) and Proxmox API online; ensuring certificates, token, and default storage."
+pvecm updatecerts --silent >/dev/null 2>&1 || true
 
 # 2. Ensure dedicated API user `ns8-agent@pam` exists and holds Administrator on `/`
 if ! pvesh get "/access/users/${API_USER}" --output-format json >/dev/null 2>&1; then

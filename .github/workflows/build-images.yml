@@ -88,6 +88,106 @@ jobs:
           echo "imagetag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "repobase=${REPOBASE_LC}" >> "${GITHUB_OUTPUT}"
 
+      - name: Build OCI images locally (pre-publish)
+        id: build
+        env:
+          CONTAINER_ENGINE: docker
+          BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+          REPOBASE: ${{ steps.meta.outputs.repobase }}
+          IMAGETAG: ${{ steps.meta.outputs.imagetag }}
+          TAG_LATEST: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
+          PUBLISH_IMAGES: "0"
+        run: |
+          chmod +x build-images.sh
+          ./build-images.sh
+
+      - name: Live-boot Proxmox VE container smoke test (pmxcfs, pvesh, https:8006)
+        env:
+          PVE_IMAGE: ${{ steps.build.outputs.pve_image }}
+        run: |
+          set -euo pipefail
+
+          sudo modprobe fuse || true
+          sudo modprobe tun || true
+
+          echo "==> Loading ${PVE_IMAGE} into rootful Podman for NS8 systemd smoke test..."
+          docker save "${PVE_IMAGE}" | sudo podman load
+
+          cleanup() {
+            sudo podman rm -f pve-ci-smoke >/dev/null 2>&1 || true
+          }
+          dump_diagnostics() {
+            echo "::error::Proxmox VE live-boot smoke test failed — dumping container diagnostics"
+            sudo podman ps -a || true
+            sudo podman logs pve-ci-smoke || true
+            sudo podman exec pve-ci-smoke systemctl --failed --no-pager || true
+            sudo podman exec pve-ci-smoke systemctl status --no-pager -l \
+              pve-cluster pvedaemon pveproxy ns8-pve-preinit ns8-pve-apitoken || true
+            sudo podman exec pve-ci-smoke journalctl -b --no-pager -n 250 || true
+            sudo podman exec pve-ci-smoke cat /etc/hosts || true
+            sudo podman exec pve-ci-smoke ip addr show || true
+            sudo podman exec pve-ci-smoke ls -la /etc/pve /var/lib/pve-cluster || true
+          }
+          trap cleanup EXIT
+          trap dump_diagnostics ERR
+
+          echo "==> Booting rootful Podman systemd container pve-ci-smoke..."
+          sudo podman run -d \
+            --name pve-ci-smoke \
+            --privileged \
+            --security-opt label=disable \
+            --systemd=always \
+            --hostname=pve-node1 \
+            -e PVE_NODE_IP=10.254.239.1 \
+            -e PVE_HOSTNAME=pve-node1 \
+            --device=/dev/fuse \
+            --device=/dev/net/tun \
+            -p 127.0.0.1:18006:8006 \
+            "${PVE_IMAGE}"
+
+          echo "==> Waiting up to 90s for pmxcfs (/etc/pve), API token, and pveproxy (:8006)..."
+          READY=0
+          for attempt in $(seq 1 45); do
+            if sudo podman exec pve-ci-smoke bash -c \
+                 'mountpoint -q /etc/pve && test -f /etc/pve/.version && test -s /var/lib/pve-cluster/ns8-api.token' \
+               && sudo podman exec pve-ci-smoke curl -skf https://127.0.0.1:8006/ >/dev/null 2>&1; then
+              READY=1
+              echo "==> Proxmox VE services online after $((attempt * 2))s!"
+              break
+            fi
+            sleep 2
+          done
+
+          if [[ "${READY}" != "1" ]]; then
+            echo "Timed out waiting for Proxmox VE container readiness after 90s"
+            false
+          fi
+
+          echo "==> [1/4] Verifying pmxcfs FUSE mount (/etc/pve & /etc/pve/.version)..."
+          sudo podman exec pve-ci-smoke mountpoint -q /etc/pve
+          sudo podman exec pve-ci-smoke test -f /etc/pve/.version
+          sudo podman exec pve-ci-smoke cat /etc/pve/.members
+
+          echo "==> [2/4] Verifying pvesh get /version..."
+          sudo podman exec pve-ci-smoke pvesh get /version --output-format json
+
+          echo "==> [3/4] Verifying cfs-lock write via pvesh create /access/domains..."
+          sudo podman exec pve-ci-smoke pvesh create /access/domains \
+            --realm ad.bls-isp.test \
+            --type ad \
+            --server1 127.0.0.1 \
+            --domain ad.bls-isp.test
+          sudo podman exec pve-ci-smoke pvesh get /access/domains/ad.bls-isp.test --output-format json
+          sudo podman exec pve-ci-smoke pvesh delete /access/domains/ad.bls-isp.test
+
+          echo "==> [4/4] Verifying HTTPS WebUI on https://127.0.0.1:8006/ and published port..."
+          HTML_IN="$(sudo podman exec pve-ci-smoke curl -skf https://127.0.0.1:8006/)"
+          grep -qi "proxmox" <<< "${HTML_IN}"
+          HTML_HOST="$(curl -skf https://127.0.0.1:18006/)"
+          grep -qi "proxmox" <<< "${HTML_HOST}"
+
+          echo "==> Live-boot Proxmox VE smoke test PASSED 100%!"
+
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
@@ -96,14 +196,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build (and optionally publish) OCI images
+      - name: Publish verified OCI images to GHCR
+        if: github.event_name != 'pull_request'
         env:
-          CONTAINER_ENGINE: docker
-          BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
           REPOBASE: ${{ steps.meta.outputs.repobase }}
           IMAGETAG: ${{ steps.meta.outputs.imagetag }}
           TAG_LATEST: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
-          PUBLISH_IMAGES: ${{ github.event_name != 'pull_request' && '1' || '0' }}
+          PVE_IMAGE: ${{ steps.build.outputs.pve_image }}
+          MODULE_IMAGE: ${{ steps.build.outputs.module_image }}
         run: |
-          chmod +x build-images.sh
-          ./build-images.sh
+          set -euo pipefail
+          images=("${PVE_IMAGE}" "${MODULE_IMAGE}")
+          if [[ "${TAG_LATEST}" == "1" && "${IMAGETAG}" != "latest" ]]; then
+            images+=("${REPOBASE}/proxmox-ve:latest" "${REPOBASE}/proxmox:latest")
+          fi
+          for img in "${images[@]}"; do
+            echo "==> Pushing ${img}..."
+            docker push "${img}"
+          done

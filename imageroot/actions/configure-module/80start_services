@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enable and restart the rootful Proxmox VE systemd service."""
+"""Enable, restart, and wait for pmxcfs readiness of the rootful Proxmox VE systemd service."""
 
 from __future__ import annotations
 
@@ -7,6 +7,12 @@ import os
 import pathlib
 import subprocess
 import sys
+
+_BIN_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "bin")
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
+
+import pve_api  # noqa: E402
 
 
 def main() -> int:
@@ -28,9 +34,23 @@ def main() -> int:
         subprocess.run(["systemctl", "daemon-reload"], stdout=sys.stderr, check=False)
         subprocess.run(["systemctl", "enable", "proxmox-ve.service"], stdout=sys.stderr, check=False)
         cp = subprocess.run(["systemctl", "restart", "proxmox-ve.service"], stdout=sys.stderr, check=False)
-        return cp.returncode
+        if cp.returncode != 0:
+            return cp.returncode
     except OSError:
         return 0
+
+    try:
+        timeout_sec = float(os.environ.get("PVE_READY_TIMEOUT_SEC", "45"))
+    except ValueError:
+        timeout_sec = 45.0
+
+    if not pve_api.wait_for_pmxcfs_online(module_id, timeout_sec=timeout_sec, poll_interval_sec=1.0):
+        print(
+            f"<4>{module_id}-pve started but /etc/pve/.version was not yet online after {timeout_sec:.0f}s",
+            file=sys.stderr,
+        )
+
+    return 0
 
 
 if __name__ == "__main__":

@@ -28,6 +28,8 @@ Restart=on-failure
 RestartSec=10
 TimeoutStartSec=300
 TimeoutStopSec=120
+ExecStartPre=-/usr/sbin/modprobe fuse
+ExecStartPre=-/usr/sbin/modprobe tun
 ExecStartPre=/bin/rm -f %t/${MODULE_ID}-pve.pid %t/${MODULE_ID}-pve.ctr-id
 ExecStartPre=/bin/mkdir -p ${VM_STORAGE_PATH} /var/lib/nethserver/${MODULE_ID}/pve-cluster
 # Conditional hardware passthrough:
