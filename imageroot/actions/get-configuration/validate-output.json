@@ -83,6 +83,31 @@
       "type": "string",
       "title": "Comma-separated AD/LDAP admin groups"
     },
+    "admin_users_list": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "title": "Selected AD/LDAP admin usernames"
+    },
+    "admin_groups_list": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "title": "Selected AD/LDAP admin group names"
+    },
+    "pve_role": {
+      "type": "string",
+      "enum": [
+        "Administrator",
+        "PVEAdmin",
+        "PVEVMAdmin",
+        "PVEVMUser",
+        "PVEAuditor"
+      ],
+      "title": "Proxmox VE ACL role"
+    },
     "backup_status": {
       "type": "object",
       "required": [

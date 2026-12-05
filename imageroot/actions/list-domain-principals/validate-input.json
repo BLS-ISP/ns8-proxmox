@@ -1,0 +1,30 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "list-domain-principals input",
+  "description": "List and search users and groups from an NS8 Samba AD / OpenLDAP user domain",
+  "type": "object",
+  "required": [
+    "domain"
+  ],
+  "properties": {
+    "domain": {
+      "type": "string",
+      "title": "NS8 User Domain",
+      "description": "Name of the NS8 user domain (e.g. ad.example.org)"
+    },
+    "search": {
+      "type": "string",
+      "title": "Search filter",
+      "description": "Optional case-insensitive substring filter across username, display name, mail, group, and description",
+      "default": ""
+    },
+    "limit": {
+      "type": "integer",
+      "title": "Maximum results per category",
+      "minimum": 1,
+      "maximum": 5000,
+      "default": 500
+    }
+  },
+  "additionalProperties": false
+}

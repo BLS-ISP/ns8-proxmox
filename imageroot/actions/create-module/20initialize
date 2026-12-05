@@ -11,6 +11,7 @@ import sys
 import agent
 
 DEFAULT_ADMIN_GROUPS = "Domain Admins,admins,administrators"
+DEFAULT_PVE_ROLE = "Administrator"
 
 
 def _parse_node_id(raw: str | None) -> int:
@@ -51,6 +52,7 @@ def main() -> None:
     agent.set_env("ROOT_PASSWORD_SET", "False")
     agent.set_env("USER_DOMAIN", "")
     agent.set_env("AD_SYNC_ENABLED", "False")
+    agent.set_env("PVE_ROLE", DEFAULT_PVE_ROLE)
     agent.set_env("ADMIN_USERS", "")
     agent.set_env("ADMIN_GROUPS", DEFAULT_ADMIN_GROUPS)
     agent.set_env("LDAPPROXY_RICH_RULE", "")

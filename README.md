@@ -64,8 +64,11 @@ Nach der Installation in der NS8-Cockpit-UI unter **Proxmox VE -> Einstellungen*
 #### A. Deterministische Node-Identität (`pmxcfs`-Quorum-Schutz)
 Jeder NS8-Node erhält automatisch die feste Overlay-IP `10.254.239.<NODE_ID>` und den Hostnamen `pve-node<NODE_ID>`. `ns8-pve-preinit.service` setzt diese Zuordnung **vor** dem Start von `pve-cluster.service` in `/etc/hosts` und auf dem dedizierten Nicht-Loopback-Interface `ns8pve0`, sodass das Proxmox-Cluster-Dateisystem (`/etc/pve` FUSE) bei Podman- oder Server-Neustarts niemals das Quorum verliert.
 
-#### B. NS8-Benutzerdomänen (Samba AD / OpenLDAP) & Auto-ACL
-Unter **Einstellungen** lässt sich eine vorhandene NS8-Benutzerdomäne per 1-Klick als Authentifizierungs-Realm in Proxmox synchronisieren (`sync-user-domain`), inklusive automatischer Firewall-Freischaltung zu `ns8-ldapproxy` und Vergabe der `Administrator`-Rolle auf `/` für konfigurierte Domänen-Benutzer und -Gruppen. Zudem kann optional ein Notfall-Passwort für `root@pam` gesetzt werden.
+#### B. NS8-Benutzerdomänen (Samba AD / OpenLDAP) mit Live-Verzeichnissuche & Rollenwahl
+Unter **Einstellungen** lässt sich eine vorhandene NS8-Benutzerdomäne per 1-Klick als Authentifizierungs-Realm in Proxmox einbinden (`sync-user-domain`):
+- **Live-Benutzer- & Gruppensuche (`list-domain-principals`):** Durchsucht NS8 Samba AD / OpenLDAP in Echtzeit nach Benutzernamen, Anzeigenamen, E-Mail-Adressen und Gruppenbeschreibungen mit komfortabler Multi-Select-Chip-Auswahl.
+- **Proxmox-Rollenwahl (`pve_role`):** Weist ausgewählten Benutzern und Gruppen (inkl. automatischer Auflösung von AD-Gruppen wie `"Domain Admins"`) wahlweise `Administrator` (Standard), `PVEAdmin`, `PVEVMAdmin`, `PVEVMUser` oder `PVEAuditor` auf `/` zu und schaltet die Host-Firewall für `ns8-ldapproxy` automatisch frei.
+- Optional kann zusätzlich ein Notfall-Passwort für den lokalen `root@pam`-Zugang gesetzt werden.
 
 #### C. Zweistufiges VM-Netzwerk mit 60-Sekunden-Auto-Rollback
 - **Stufe 1 — Internes NAT (`vmbr0`, Standard):** Risikofreier Sofortstart (`10.254.240.1/24` mit MASQUERADE). Verändert keine aktive Host-Netzwerkkarte und ist zu 100 % kompatibel mit strengen MAC-Filtern bei Cloud-/Dedicated-Providern (z. B. Hetzner, OVH).
@@ -104,7 +107,7 @@ Install from the NS8 Software Center or run on the NS8 leader node:
 add-module ghcr.io/bls-isp/proxmox:latest 1
 ```
 
-Then open **Proxmox VE -> Settings** in NS8 Cockpit to assign a Traefik **FQDN** (HTTPS + WebSockets for noVNC/xterm.js work out of the box) and optionally bind your NS8 Samba AD / OpenLDAP domain.
+Then open **Proxmox VE -> Settings** in NS8 Cockpit to assign a Traefik **FQDN** (HTTPS + WebSockets for noVNC/xterm.js work out of the box), optionally set an emergency `root@pam` password, and bind your NS8 Samba AD / OpenLDAP domain using the **live AD/LDAP user & group search pickers** (`list-domain-principals`) and Proxmox role selector (`Administrator`, `PVEAdmin`, `PVEVMAdmin`, `PVEVMUser`, `PVEAuditor`).
 
 ### 3. Key Architectural Safeguards
 

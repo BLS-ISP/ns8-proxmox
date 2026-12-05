@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import sys
 
 _BIN_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "bin")
@@ -15,6 +16,8 @@ if _BIN_DIR not in sys.path:
 import pve_api  # noqa: E402
 
 DEFAULT_ADMIN_GROUPS = "Domain Admins,admins,administrators"
+DEFAULT_PVE_ROLE = "Administrator"
+ALLOWED_PVE_ROLES = ("Administrator", "PVEAdmin", "PVEVMAdmin", "PVEVMUser", "PVEAuditor")
 
 
 def _env_bool(*keys: str, default: bool = False) -> bool:
@@ -23,6 +26,15 @@ def _env_bool(*keys: str, default: bool = False) -> bool:
         if val is not None and val != "":
             return val.strip().lower() in ("1", "true", "yes", "on")
     return default
+
+
+def _split_csv(raw_val: str) -> list[str]:
+    items: list[str] = []
+    for part in re.split(r"[,;]", raw_val or ""):
+        cleaned = part.strip()
+        if cleaned and cleaned not in items:
+            items.append(cleaned)
+    return items
 
 
 def main() -> None:
@@ -61,6 +73,11 @@ def main() -> None:
         if "ADMIN_GROUPS" in os.environ
         else DEFAULT_ADMIN_GROUPS
     )
+    admin_users_list = _split_csv(admin_users)
+    admin_groups_list = _split_csv(admin_groups)
+
+    raw_role = (os.environ.get("PVE_ROLE") or DEFAULT_PVE_ROLE).strip()
+    pve_role = raw_role if raw_role in ALLOWED_PVE_ROLES else DEFAULT_PVE_ROLE
 
     if pve_running:
         backup_status = pve_api.get_backup_status(module_id)
@@ -87,6 +104,9 @@ def main() -> None:
         "ad_sync_enabled": ad_sync_enabled,
         "admin_users": admin_users,
         "admin_groups": admin_groups,
+        "admin_users_list": admin_users_list,
+        "admin_groups_list": admin_groups_list,
+        "pve_role": pve_role,
         "backup_status": backup_status,
     }
 

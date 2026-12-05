@@ -130,7 +130,9 @@ REAL_NS8_AGENT_TASKS_EXPORTS = frozenset(
 )
 
 REAL_NS8_AGENT_LDAPPROXY_EXPORTS = frozenset({"Ldapproxy"})
-REAL_NS8_AGENT_LDAPCLIENT_EXPORTS = frozenset({"Ldapclient", "LdapclientAd", "LdapclientRfc2307"})
+REAL_NS8_AGENT_LDAPCLIENT_EXPORTS = frozenset(
+    {"Ldapclient", "LdapclientAd", "LdapclientRfc2307", "LdapclientEntryNotFound", "LdapclientUnknownSchema"}
+)
 
 # Real upstream NethServer/ns8-traefik & NethServer/ns8-core task input schemas
 UPSTREAM_TASK_SCHEMAS: dict[str, dict[str, Any]] = {
@@ -228,6 +230,24 @@ UPSTREAM_TASK_SCHEMAS: dict[str, dict[str, Any]] = {
         "additionalProperties": False,
         "properties": {
             "rich_rules": {"type": "array", "items": {"type": "string"}},
+        },
+    },
+    "list-domain-users": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "required": ["domain"],
+        "additionalProperties": False,
+        "properties": {
+            "domain": {"type": "string", "minLength": 1},
+        },
+    },
+    "list-domain-groups": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "required": ["domain"],
+        "additionalProperties": False,
+        "properties": {
+            "domain": {"type": "string", "minLength": 1},
         },
     },
 }
@@ -417,6 +437,87 @@ class NS8MockHarness:
                 "tls": False,
                 "tls_verify": False,
                 "providers": [{"host": "127.0.0.1", "port": 20101, "id": "openldap1"}],
+            },
+        }
+
+        # Mock NS8 directory users & groups matching upstream cluster/actions/list-domain-{users,groups}
+        self.domain_directory: dict[str, dict[str, list[dict[str, Any]]]] = {
+            "ad.example.org": {
+                "users": [
+                    {
+                        "user": "genera",
+                        "display_name": "General Admin",
+                        "locked": False,
+                        "expired": False,
+                        "mail": "genera@example.org",
+                        "must_change": False,
+                        "password_expiration": -1,
+                    },
+                    {
+                        "user": "administrator",
+                        "display_name": "Domain Administrator",
+                        "locked": False,
+                        "expired": False,
+                        "mail": "admin@example.org",
+                        "must_change": False,
+                        "password_expiration": -1,
+                    },
+                    {
+                        "user": "jdoe",
+                        "display_name": "Jane Doe",
+                        "locked": False,
+                        "expired": False,
+                        "mail": "jane.doe@sales.example.org",
+                        "must_change": False,
+                        "password_expiration": -1,
+                    },
+                    {
+                        "user": "disabled_svc",
+                        "display_name": "Disabled Service Account",
+                        "locked": True,
+                        "expired": False,
+                        "mail": "",
+                        "must_change": False,
+                        "password_expiration": -1,
+                    },
+                ],
+                "groups": [
+                    {
+                        "group": "Domain Admins",
+                        "description": "Designated administrators of the domain",
+                        "users": ["administrator", "genera"],
+                    },
+                    {
+                        "group": "admins",
+                        "description": "IT Infrastructure Admins",
+                        "users": ["genera"],
+                    },
+                    {
+                        "group": "VmOperators",
+                        "description": "Proxmox VM Operators",
+                        "users": ["jdoe"],
+                    },
+                ],
+            },
+            "ldap.example.org": {
+                "users": [
+                    {
+                        "user": "ladmin",
+                        "display_name": "LDAP Admin",
+                        "locked": False,
+                        "expired": False,
+                        "mail": "ladmin@ldap.example.org",
+                        "must_change": False,
+                        "password_expiration": -1,
+                    }
+                ],
+                "groups": [
+                    {
+                        "group": "admins",
+                        "description": "LDAP Administrators",
+                        "users": ["ladmin"],
+                    }
+                ],
             },
         }
 
@@ -1112,6 +1213,18 @@ class NS8MockHarness:
                     "error": "",
                     "exit_code": 0,
                 }
+            if action == "list-domain-users" and isinstance(data, dict):
+                dom_name = data.get("domain", "")
+                if dom_name not in harness.ldap_domains:
+                    return {"output": None, "error": f"Domain {dom_name!r} not found", "exit_code": 2}
+                dir_entry = harness.domain_directory.get(dom_name, {"users": [], "groups": []})
+                return {"output": {"users": [dict(u) for u in dir_entry.get("users", [])]}, "error": "", "exit_code": 0}
+            if action == "list-domain-groups" and isinstance(data, dict):
+                dom_name = data.get("domain", "")
+                if dom_name not in harness.ldap_domains:
+                    return {"output": None, "error": f"Domain {dom_name!r} not found", "exit_code": 2}
+                dir_entry = harness.domain_directory.get(dom_name, {"users": [], "groups": []})
+                return {"output": {"groups": [dict(g) for g in dir_entry.get("groups", [])]}, "error": "", "exit_code": 0}
             return {"output": {}, "error": "", "exit_code": 0}
 
         def tasks_run_nowait(agent_id: str, action: str, data: Any = {}, **kwargs: Any) -> str:
@@ -1194,12 +1307,55 @@ class NS8MockHarness:
             def get_ldap_groups_search_filter_clause(self, domain: str) -> str:
                 return ""
 
+        class LdapclientEntryNotFound(Exception):
+            pass
+
+        class LdapclientUnknownSchema(Exception):
+            pass
+
+        class _MockLdapConnInstance:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+                base_dn = str(kwargs.get("base_dn", "")).lower()
+                self._dom_key = "ldap.example.org" if "dc=ldap" in base_dn else "ad.example.org"
+
+            def __enter__(self) -> "_MockLdapConnInstance":
+                return self
+
+            def __exit__(self, *exc: Any) -> None:
+                pass
+
+            def list_users(self, extra_info: bool = False) -> list[dict[str, Any]]:
+                entry = harness.domain_directory.get(self._dom_key, {"users": []})
+                return [dict(u) for u in entry.get("users", [])]
+
+            def list_groups(self) -> list[dict[str, Any]]:
+                entry = harness.domain_directory.get(self._dom_key, {"groups": []})
+                return [dict(g) for g in entry.get("groups", [])]
+
+            def get_group(self, group: str) -> dict[str, Any]:
+                entry = harness.domain_directory.get(self._dom_key, {"groups": [], "users": []})
+                users_by_id = {u["user"]: u for u in entry.get("users", [])}
+                for g in entry.get("groups", []):
+                    if g["group"].lower() == group.lower():
+                        return {
+                            "group": g["group"],
+                            "description": g.get("description", ""),
+                            "users": [
+                                {"user": u, "display_name": users_by_id.get(u, {}).get("display_name", u)}
+                                for u in g.get("users", [])
+                            ],
+                        }
+                raise LdapclientEntryNotFound(group)
+
         class Ldapclient:
             @staticmethod
-            def factory(**kwargs: Any) -> Any:
+            def factory(**kwargs: Any) -> _MockLdapConnInstance:
                 if "schema" not in kwargs:
                     raise KeyError("schema")
-                return types.SimpleNamespace(**kwargs)
+                if kwargs["schema"] not in ("ad", "rfc2307"):
+                    raise LdapclientUnknownSchema(kwargs["schema"])
+                return _MockLdapConnInstance(**kwargs)
 
         tasks_mod.run = tasks_run
         tasks_mod.run_nowait = tasks_run_nowait
@@ -1211,6 +1367,8 @@ class NS8MockHarness:
 
         ldapproxy_mod.Ldapproxy = Ldapproxy
         ldapclient_mod.Ldapclient = Ldapclient
+        ldapclient_mod.LdapclientEntryNotFound = LdapclientEntryNotFound
+        ldapclient_mod.LdapclientUnknownSchema = LdapclientUnknownSchema
 
         agent_mod.redis_connect = redis_connect
         agent_mod.read_envfile = read_envfile

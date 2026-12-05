@@ -564,3 +564,117 @@ def test_update_module_20pull_images_cleans_stale_image_and_restarts_service(ns8
     assert any(("try-restart" in cmd or "restart" in cmd) and "proxmox-ve" in cmd for cmd in sys_cmds), (
         f"Expected systemctl try-restart/restart proxmox-ve.service in 20pull_images, got {sys_cmds}"
     )
+
+
+def test_list_domain_principals_full_listing_search_limit_and_unknown_domain(ns8_harness) -> None:
+    """v1.2.0: list-domain-principals must query NS8 directory users/groups, filter by search, and reject unknown domain."""
+    # Ensure it works BEFORE bind_user_domains has ever been called!
+    assert ns8_harness.bound_user_domains == []
+
+    # 1. Full listing for ad.example.org
+    res_all = ns8_harness.run_action(
+        "list-domain-principals",
+        input_data={"domain": "ad.example.org", "search": "", "limit": 500},
+    )
+    assert res_all.exit_code == 0, f"list-domain-principals failed: {res_all.stderr}"
+    out_all = res_all.json_output
+    assert out_all["domain"] == "ad.example.org"
+    assert out_all["schema"] == "ad"
+    assert out_all["total_users"] == 4
+    assert out_all["total_groups"] == 3
+    users_by_name = {u["user"]: u for u in out_all["users"]}
+    assert users_by_name["genera"]["display_name"] == "General Admin"
+    assert users_by_name["jdoe"]["mail"] == "jane.doe@sales.example.org"
+    assert users_by_name["disabled_svc"]["locked"] is True
+
+    groups_by_name = {g["group"]: g for g in out_all["groups"]}
+    assert groups_by_name["Domain Admins"]["member_count"] == 2
+    assert "Designated administrators" in groups_by_name["Domain Admins"]["description"]
+
+    # 2. Case-insensitive substring search across user mail / display_name and group description
+    res_mail = ns8_harness.run_action(
+        "list-domain-principals",
+        input_data={"domain": "ad.example.org", "search": "SALES.EXAMPLE", "limit": 500},
+    )
+    assert res_mail.exit_code == 0
+    out_mail = res_mail.json_output
+    assert [u["user"] for u in out_mail["users"]] == ["jdoe"]
+    assert out_mail["groups"] == []
+
+    res_grp = ns8_harness.run_action(
+        "list-domain-principals",
+        input_data={"domain": "ad.example.org", "search": "designated", "limit": 500},
+    )
+    assert res_grp.exit_code == 0
+    out_grp = res_grp.json_output
+    assert [g["group"] for g in out_grp["groups"]] == ["Domain Admins"]
+
+    # 3. Limit capping
+    res_lim = ns8_harness.run_action(
+        "list-domain-principals",
+        input_data={"domain": "ad.example.org", "search": "", "limit": 2},
+    )
+    assert res_lim.exit_code == 0
+    assert len(res_lim.json_output["users"]) == 2
+
+    # 4. Unknown domain and empty domain exit 2 with validation-failed
+    res_unknown = ns8_harness.run_action(
+        "list-domain-principals",
+        input_data={"domain": "unknown.example.org"},
+    )
+    assert res_unknown.exit_code == 2
+    assert "validation-failed" in ns8_harness.status_history
+
+
+def test_sync_user_domain_accepts_array_principals_and_custom_pve_role(ns8_harness) -> None:
+    """v1.2.0: sync-user-domain must accept array admin_users/admin_groups and grant selected pve_role."""
+    ns8_harness.seed_env(
+        MODULE_ID="proxmox1",
+        NODE_ID="1",
+        TCP_PORT="20001",
+        PVE_NODE_IP="10.254.239.1",
+        PVE_HOSTNAME="pve-node1",
+    )
+    ns8_harness.simulated_ldap_synced_groups = ["VmOperators"]
+
+    res = ns8_harness.run_action(
+        "sync-user-domain",
+        input_data={
+            "domain": "ad.example.org",
+            "enable": True,
+            "default_realm": True,
+            "admin_users": ["jdoe"],
+            "admin_groups": ["Domain Admins", "VmOperators"],
+            "pve_role": "PVEVMAdmin",
+        },
+    )
+    assert res.exit_code == 0, f"sync-user-domain array/pve_role failed: {res.stderr}"
+    ns8_harness.assert_env_dumped()
+    out = res.json_output
+    realm = out["realm"]
+
+    assert out["status"] == "ok"
+    assert out["pve_role"] == "PVEVMAdmin"
+    assert isinstance(out.get("synced_admins"), list) and f"jdoe@{realm}" in out["synced_admins"]
+    # 'Domain Admins' members ('genera', 'administrator') resolved via Ldapclient.get_group must also be provisioned!
+    assert f"genera@{realm}" in out["synced_admins"]
+    assert isinstance(out.get("synced_groups"), list)
+
+    # Verify PVEVMAdmin role (not hardcoded Administrator) granted on '/'
+    assert any(
+        a.get("path") == "/" and a.get("ugid") == f"jdoe@{realm}" and a.get("roleid") == "PVEVMAdmin"
+        for a in ns8_harness.pve_acls
+    ), f"Expected PVEVMAdmin user ACL for jdoe@{realm}, got {ns8_harness.pve_acls}"
+    assert any(
+        a.get("path") == "/"
+        and a.get("type") == "group"
+        and "vmoperators" in str(a.get("ugid", "")).lower()
+        and a.get("roleid") == "PVEVMAdmin"
+        for a in ns8_harness.pve_acls
+    ), f"Expected PVEVMAdmin group ACL for VmOperators, got {ns8_harness.pve_acls}"
+
+    # Verify get-configuration exposes admin_users_list, admin_groups_list, and pve_role
+    cfg = ns8_harness.run_action("get-configuration").json_output
+    assert cfg["pve_role"] == "PVEVMAdmin"
+    assert cfg["admin_users_list"] == ["jdoe"]
+    assert "Domain Admins" in cfg["admin_groups_list"] and "VmOperators" in cfg["admin_groups_list"]

@@ -53,6 +53,7 @@ CORE_NS8_ACTIONS = {
 EXPECTED_UI_MODULE_ACTIONS = {
     "get-configuration",
     "configure-module",
+    "list-domain-principals",
     "sync-user-domain",
     "get-network-config",
     "configure-lan-bridge",

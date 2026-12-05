@@ -152,22 +152,47 @@
       </div>
     </div>
 
-    <!-- Section 2: 1-Click NS8 User Domain (Samba AD / OpenLDAP) Proxmox Realm Binding -->
+    <!-- Section 2: NS8 User Domain (Samba AD / OpenLDAP) Live Directory Search & ACL Sync -->
     <div class="bx--row">
       <div class="bx--col-lg-12">
         <cv-tile light class="section-tile">
-          <div class="section-header">
-            <Events20 />
-            <h4>{{ $t("settings.user_domain_title") }}</h4>
+          <div class="section-header domain-section-header">
+            <div class="domain-title-group">
+              <Events20 />
+              <h4>{{ $t("settings.user_domain_title") }}</h4>
+            </div>
+            <NsButton
+              v-if="selectedDomain"
+              kind="ghost"
+              size="small"
+              :icon="Renew20"
+              :loading="isLoadingDirectory"
+              :disabled="isLoadingDirectory || loading.syncUserDomain"
+              type="button"
+              @click="reloadDirectory"
+            >
+              {{ $t("settings.reload_directory") }}
+            </NsButton>
           </div>
           <p class="section-description">
             {{ $t("settings.user_domain_description") }}
           </p>
 
+          <!-- Post-sync inline summary notification -->
+          <NsInlineNotification
+            v-if="syncSummary"
+            kind="success"
+            :title="syncSummary.title"
+            :description="syncSummary.description"
+            :showCloseButton="true"
+            @close="syncSummary = null"
+            class="mg-bottom-md"
+          />
+
           <cv-skeleton-text
             v-if="loading.getConfiguration || loading.listUserDomains"
             :paragraph="true"
-            :line-count="4"
+            :line-count="5"
           />
 
           <cv-form v-else @submit.prevent="syncUserDomain">
@@ -217,26 +242,77 @@
             </NsToggle>
 
             <template v-if="isAdSyncEnabled">
-              <NsTextInput
-                v-model.trim="adminUsers"
-                :label="$t('settings.admin_users_label')"
-                :placeholder="$t('settings.admin_users_placeholder')"
-                :helper-text="$t('settings.admin_users_helper')"
-                :invalid-message="error.admin_users"
+              <NsComboBox
+                v-model="selectedPveRole"
+                :title="$t('settings.pve_role_label')"
+                :label="$t('settings.pve_role_placeholder')"
+                :invalid-message="error.pve_role"
+                :auto-filter="false"
+                :auto-highlight="true"
+                :options="pveRoleOptions"
                 :disabled="loading.syncUserDomain"
-                ref="admin_users"
               />
 
-              <NsTextInput
-                v-model.trim="adminGroups"
-                :label="$t('settings.admin_groups_label')"
-                :placeholder="$t('settings.admin_groups_placeholder')"
-                :helper-text="$t('settings.admin_groups_helper')"
-                :invalid-message="error.admin_groups"
-                :disabled="loading.syncUserDomain"
-                ref="admin_groups"
+              <DomainPrincipalPicker
+                v-model="selectedAdminUsers"
+                principalType="user"
+                tagKind="blue"
+                :items="directoryUsers"
+                :totalCount="directoryTotalUsers"
+                :loading="loading.listDomainPrincipalsUsers"
+                :disabled="loading.syncUserDomain || !selectedDomain"
+                :title="$t('settings.admin_users_label')"
+                :placeholder="$t('settings.user_search_placeholder')"
+                :helperText="$t('settings.admin_users_helper')"
+                :invalidMessage="error.admin_users"
+                :emptySelectionLabel="$t('settings.no_users_selected')"
+                :noResultsLabel="$t('settings.no_matching_users')"
+                :loadingLabel="$t('settings.loading_directory')"
+                :countTemplate="$t('settings.users_count_summary')"
+                :addCustomTemplate="$t('settings.add_custom_user')"
+                :lockedLabel="$t('settings.account_locked')"
+                :browseListLabel="$t('settings.browse_directory')"
+                :hideListLabel="$t('settings.hide_directory')"
+                :removeAriaLabel="$t('settings.remove_principal')"
+                :clearSearchLabel="$t('settings.clear_search')"
+                @search="onUserSearch"
+              />
+
+              <DomainPrincipalPicker
+                v-model="selectedAdminGroups"
+                principalType="group"
+                tagKind="teal"
+                :items="directoryGroups"
+                :totalCount="directoryTotalGroups"
+                :loading="loading.listDomainPrincipalsGroups"
+                :disabled="loading.syncUserDomain || !selectedDomain"
+                :title="$t('settings.admin_groups_label')"
+                :placeholder="$t('settings.group_search_placeholder')"
+                :helperText="$t('settings.admin_groups_helper')"
+                :invalidMessage="error.admin_groups"
+                :emptySelectionLabel="$t('settings.no_groups_selected')"
+                :noResultsLabel="$t('settings.no_matching_groups')"
+                :loadingLabel="$t('settings.loading_directory')"
+                :countTemplate="$t('settings.groups_count_summary')"
+                :memberCountTemplate="$t('settings.group_members_count')"
+                :addCustomTemplate="$t('settings.add_custom_group')"
+                :browseListLabel="$t('settings.browse_directory')"
+                :hideListLabel="$t('settings.hide_directory')"
+                :removeAriaLabel="$t('settings.remove_principal')"
+                :clearSearchLabel="$t('settings.clear_search')"
+                @search="onGroupSearch"
               />
             </template>
+
+            <NsInlineNotification
+              v-if="error.listDomainPrincipals"
+              kind="warning"
+              :title="$t('action.list-domain-principals')"
+              :description="error.listDomainPrincipals"
+              :showCloseButton="true"
+              @close="error.listDomainPrincipals = ''"
+              class="mg-bottom-md"
+            />
 
             <NsInlineNotification
               v-if="error.syncUserDomain"
@@ -275,16 +351,21 @@ import {
   IconService,
 } from "@nethserver/ns8-ui-lib";
 import to from "@/utils/to";
+import DomainPrincipalPicker from "@/components/DomainPrincipalPicker.vue";
 import Save20 from "@carbon/icons-vue/es/save/20";
 import Connect20 from "@carbon/icons-vue/es/connect/20";
+import Renew20 from "@carbon/icons-vue/es/renew/20";
 import Globe20 from "@carbon/icons-vue/es/globe/20";
 import Events20 from "@carbon/icons-vue/es/events/20";
+
+const DEFAULT_ADMIN_GROUPS = ["Domain Admins", "admins", "administrators"];
 
 export default {
   name: "Settings",
   components: {
     Globe20,
     Events20,
+    DomainPrincipalPicker,
   },
   mixins: [
     TaskService,
@@ -305,6 +386,7 @@ export default {
       urlCheckInterval: null,
       Save20,
       Connect20,
+      Renew20,
       fqdn: "",
       isLetsEncryptEnabled: false,
       isHttpToHttpsEnabled: true,
@@ -314,29 +396,74 @@ export default {
       isAdSyncEnabled: false,
       selectedDomain: "",
       isDefaultRealm: false,
-      adminUsers: "",
-      adminGroups: "Domain Admins,admins,administrators",
+      selectedPveRole: "Administrator",
+      selectedAdminUsers: [],
+      selectedAdminGroups: [...DEFAULT_ADMIN_GROUPS],
+      directoryUsers: [],
+      directoryGroups: [],
+      directoryTotalUsers: 0,
+      directoryTotalGroups: 0,
       userDomainOptions: [],
       saveSuccessMessage: "",
+      syncSummary: null,
       loading: {
         getConfiguration: false,
         configureModule: false,
         listUserDomains: false,
+        listDomainPrincipalsUsers: false,
+        listDomainPrincipalsGroups: false,
         syncUserDomain: false,
       },
       error: {
         fqdn: "",
         root_password: "",
         domain: "",
+        pve_role: "",
         admin_users: "",
         admin_groups: "",
         configureModule: "",
+        listDomainPrincipals: "",
         syncUserDomain: "",
       },
     };
   },
   computed: {
     ...mapState(["instanceName", "core"]),
+    isLoadingDirectory() {
+      return (
+        this.loading.listDomainPrincipalsUsers ||
+        this.loading.listDomainPrincipalsGroups
+      );
+    },
+    pveRoleOptions() {
+      return [
+        {
+          name: "Administrator",
+          label: this.$t("settings.role_administrator"),
+          value: "Administrator",
+        },
+        {
+          name: "PVEAdmin",
+          label: this.$t("settings.role_pve_admin"),
+          value: "PVEAdmin",
+        },
+        {
+          name: "PVEVMAdmin",
+          label: this.$t("settings.role_pve_vm_admin"),
+          value: "PVEVMAdmin",
+        },
+        {
+          name: "PVEVMUser",
+          label: this.$t("settings.role_pve_vm_user"),
+          value: "PVEVMUser",
+        },
+        {
+          name: "PVEAuditor",
+          label: this.$t("settings.role_pve_auditor"),
+          value: "PVEAuditor",
+        },
+      ];
+    },
   },
   watch: {
     instanceName: {
@@ -347,6 +474,11 @@ export default {
           this.listUserDomains();
         }
       },
+    },
+    selectedDomain(newDomain, oldDomain) {
+      if (newDomain && newDomain !== oldDomain && this.core && this.instanceName) {
+        this.listDomainPrincipals("", "all");
+      }
     },
   },
   beforeRouteEnter(toRoute, fromRoute, next) {
@@ -364,6 +496,18 @@ export default {
     next();
   },
   methods: {
+    parsePrincipalList(listVal, csvVal, fallbackList = []) {
+      if (Array.isArray(listVal)) {
+        return listVal.map((s) => String(s).trim()).filter(Boolean);
+      }
+      if (typeof csvVal === "string" && csvVal.trim() !== "") {
+        return csvVal
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+      return [...fallbackList];
+    },
     async getConfiguration() {
       this.loading.getConfiguration = true;
       const eventId = this.getUuid();
@@ -409,12 +553,21 @@ export default {
       if (cfg.user_domain) {
         this.selectedDomain = cfg.user_domain;
       }
-      if (typeof cfg.admin_users === "string") {
-        this.adminUsers = cfg.admin_users;
+      if (cfg.pve_role) {
+        this.selectedPveRole = cfg.pve_role;
       }
-      if (typeof cfg.admin_groups === "string" && cfg.admin_groups.trim() !== "") {
-        this.adminGroups = cfg.admin_groups;
-      }
+      this.selectedAdminUsers = this.parsePrincipalList(
+        cfg.admin_users_list,
+        cfg.admin_users,
+        []
+      );
+      const parsedGroups = this.parsePrincipalList(
+        cfg.admin_groups_list,
+        cfg.admin_groups,
+        DEFAULT_ADMIN_GROUPS
+      );
+      this.selectedAdminGroups =
+        parsedGroups.length > 0 ? parsedGroups : [...DEFAULT_ADMIN_GROUPS];
       this.loading.getConfiguration = false;
     },
     getConfigurationAborted(taskResult) {
@@ -465,6 +618,142 @@ export default {
     },
     listUserDomainsAborted() {
       this.loading.listUserDomains = false;
+    },
+    reloadDirectory() {
+      if (this.selectedDomain) {
+        this.listDomainPrincipals("", "all");
+      }
+    },
+    onUserSearch(query) {
+      if (this.selectedDomain) {
+        this.listDomainPrincipals(query, "user");
+      }
+    },
+    onGroupSearch(query) {
+      if (this.selectedDomain) {
+        this.listDomainPrincipals(query, "group");
+      }
+    },
+    async listDomainPrincipals(searchQuery = "", targetScope = "all") {
+      if (!this.core || !this.instanceName || !this.selectedDomain) {
+        return;
+      }
+
+      this.error.listDomainPrincipals = "";
+      if (targetScope === "all" || targetScope === "user") {
+        this.loading.listDomainPrincipalsUsers = true;
+      }
+      if (targetScope === "all" || targetScope === "group") {
+        this.loading.listDomainPrincipalsGroups = true;
+      }
+
+      const domainVal = this.selectedDomain;
+      const searchVal = typeof searchQuery === "string" ? searchQuery.trim() : "";
+      const limitVal = 500;
+      const eventId = this.getUuid();
+
+      this.core.$root.$once(
+        `list-domain-principals-completed-${eventId}`,
+        (taskContext, taskResult) =>
+          this.listDomainPrincipalsCompleted(
+            taskContext,
+            taskResult,
+            targetScope
+          )
+      );
+      this.core.$root.$once(
+        `list-domain-principals-aborted-${eventId}`,
+        (taskResult) => this.listDomainPrincipalsAborted(taskResult, targetScope)
+      );
+      this.core.$root.$once(
+        `list-domain-principals-validation-failed-${eventId}`,
+        (validationErrors) =>
+          this.listDomainPrincipalsValidationFailed(
+            validationErrors,
+            targetScope
+          )
+      );
+
+      const res = await to(
+        this.createModuleTaskForApp(this.instanceName, {
+          action: "list-domain-principals",
+          data: {
+            domain: domainVal,
+            search: searchVal,
+            limit: limitVal,
+          },
+          extra: {
+            title: this.$t("action.list-domain-principals"),
+            isNotificationHidden: true,
+            eventId,
+          },
+        })
+      );
+      const err = res[0];
+      if (err) {
+        if (targetScope === "all" || targetScope === "user") {
+          this.loading.listDomainPrincipalsUsers = false;
+        }
+        if (targetScope === "all" || targetScope === "group") {
+          this.loading.listDomainPrincipalsGroups = false;
+        }
+        this.createErrorNotificationForApp(
+          err,
+          `${this.$t("task.cannot_create_task")} ${this.$t(
+            "action.list-domain-principals"
+          )}`
+        );
+      }
+    },
+    listDomainPrincipalsCompleted(taskContext, taskResult, targetScope) {
+      const out = (taskResult && taskResult.output) || {};
+      if (targetScope === "all" || targetScope === "user") {
+        this.directoryUsers = Array.isArray(out.users) ? out.users : [];
+        this.directoryTotalUsers =
+          typeof out.total_users === "number"
+            ? out.total_users
+            : this.directoryUsers.length;
+        this.loading.listDomainPrincipalsUsers = false;
+      }
+      if (targetScope === "all" || targetScope === "group") {
+        this.directoryGroups = Array.isArray(out.groups) ? out.groups : [];
+        this.directoryTotalGroups =
+          typeof out.total_groups === "number"
+            ? out.total_groups
+            : this.directoryGroups.length;
+        this.loading.listDomainPrincipalsGroups = false;
+      }
+    },
+    listDomainPrincipalsAborted(taskResult, targetScope) {
+      if (targetScope === "all" || targetScope === "user") {
+        this.loading.listDomainPrincipalsUsers = false;
+      }
+      if (targetScope === "all" || targetScope === "group") {
+        this.loading.listDomainPrincipalsGroups = false;
+      }
+      this.error.listDomainPrincipals = this.$t(
+        "settings.cannot_load_domain_principals"
+      );
+      this.createErrorNotificationForApp(
+        taskResult,
+        this.$t("settings.cannot_load_domain_principals")
+      );
+    },
+    listDomainPrincipalsValidationFailed(validationErrors, targetScope) {
+      if (targetScope === "all" || targetScope === "user") {
+        this.loading.listDomainPrincipalsUsers = false;
+      }
+      if (targetScope === "all" || targetScope === "group") {
+        this.loading.listDomainPrincipalsGroups = false;
+      }
+      for (const validationError of validationErrors) {
+        const msg = this.getI18nStringWithFallback(
+          "settings.validation_" + validationError.error,
+          "error." + validationError.error,
+          this.core
+        );
+        this.error.listDomainPrincipals = msg;
+      }
     },
     validateSettingsForm() {
       this.clearErrors();
@@ -572,7 +861,11 @@ export default {
     },
     async syncUserDomain() {
       this.saveSuccessMessage = "";
+      this.syncSummary = null;
       this.error.domain = "";
+      this.error.pve_role = "";
+      this.error.admin_users = "";
+      this.error.admin_groups = "";
       this.error.syncUserDomain = "";
 
       if (!this.selectedDomain) {
@@ -596,9 +889,10 @@ export default {
       );
 
       const domainValue = this.selectedDomain;
-      const adminUsersValue = this.adminUsers || "";
-      const adminGroupsValue =
-        this.adminGroups || "Domain Admins,admins,administrators";
+      const adminUsersList = [...this.selectedAdminUsers];
+      const adminGroupsList = [...this.selectedAdminGroups];
+      const pveRoleValue = this.selectedPveRole || "Administrator";
+
       const res = await to(
         this.createModuleTaskForApp(this.instanceName, {
           action: "sync-user-domain",
@@ -606,8 +900,9 @@ export default {
             domain: domainValue,
             enable: this.isAdSyncEnabled,
             default_realm: this.isDefaultRealm,
-            admin_users: adminUsersValue,
-            admin_groups: adminGroupsValue,
+            admin_users: adminUsersList,
+            admin_groups: adminGroupsList,
+            pve_role: pveRoleValue,
           },
           extra: {
             title: this.$t("action.sync-user-domain"),
@@ -630,9 +925,33 @@ export default {
     syncUserDomainCompleted(taskContext, taskResult) {
       this.loading.syncUserDomain = false;
       const out = (taskResult && taskResult.output) || {};
-      this.saveSuccessMessage = this.$t("settings.realm_sync_saved_message", {
-        realm: out.realm || this.selectedDomain,
-      });
+      const realmName = out.realm || this.selectedDomain;
+      const roleName = out.pve_role || this.selectedPveRole || "Administrator";
+      const syncedAdmins = Array.isArray(out.synced_admins)
+        ? out.synced_admins
+        : [];
+      const syncedGroups = Array.isArray(out.synced_groups)
+        ? out.synced_groups
+        : [];
+
+      if (this.isAdSyncEnabled) {
+        this.syncSummary = {
+          title: this.$t("settings.sync_summary_title", {
+            realm: realmName,
+            role: roleName,
+          }),
+          description: this.$t("settings.sync_summary_description", {
+            userCount: syncedAdmins.length,
+            users: syncedAdmins.length ? syncedAdmins.join(", ") : "-",
+            groupCount: syncedGroups.length,
+            groups: syncedGroups.length ? syncedGroups.join(", ") : "-",
+          }),
+        };
+      } else {
+        this.saveSuccessMessage = this.$t("settings.realm_disabled_message", {
+          realm: realmName,
+        });
+      }
       this.getConfiguration();
     },
     syncUserDomainAborted(taskResult) {
@@ -654,6 +973,8 @@ export default {
         );
         if (param === "domain") {
           this.error.domain = msg;
+        } else if (param === "pve_role") {
+          this.error.pve_role = msg;
         } else if (param === "admin_users") {
           this.error.admin_users = msg;
         } else if (param === "admin_groups") {
@@ -676,5 +997,16 @@ export default {
 .root-password-title {
   font-size: 0.875rem;
   font-weight: 600;
+}
+
+.domain-section-header {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.domain-title-group {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
 }
 </style>

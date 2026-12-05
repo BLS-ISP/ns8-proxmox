@@ -35,13 +35,25 @@ EXPECTED_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
             "lets_encrypt": "not-a-bool",
         },
     },
+    "list-domain-principals": {
+        "valid": {
+            "domain": "ad.example.org",
+            "search": "genera",
+            "limit": 500,
+        },
+        "invalid": {
+            "domain": 123,
+            "limit": "five-hundred",
+        },
+    },
     "sync-user-domain": {
         "valid": {
             "domain": "ad.example.org",
             "enable": True,
             "default_realm": True,
-            "admin_users": "genera",
-            "admin_groups": "Domain Admins,admins,administrators",
+            "admin_users": ["genera", "administrator"],
+            "admin_groups": ["Domain Admins", "admins"],
+            "pve_role": "Administrator",
         },
         "invalid": {
             "domain": 999,
@@ -106,6 +118,9 @@ EXPECTED_OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
             "ad_sync_enabled": True,
             "admin_users": "genera",
             "admin_groups": "Domain Admins,admins,administrators",
+            "admin_users_list": ["genera"],
+            "admin_groups_list": ["Domain Admins", "admins", "administrators"],
+            "pve_role": "Administrator",
             "root_password_configured": True,
             "backup_status": {
                 "has_backup_jobs": False,
@@ -118,11 +133,41 @@ EXPECTED_OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
             "backup_status": "invalid",
         },
     },
+    "list-domain-principals": {
+        "valid": {
+            "domain": "ad.example.org",
+            "schema": "ad",
+            "total_users": 2,
+            "total_groups": 1,
+            "users": [
+                {
+                    "user": "genera",
+                    "display_name": "General Admin",
+                    "mail": "genera@example.org",
+                    "locked": False,
+                }
+            ],
+            "groups": [
+                {
+                    "group": "Domain Admins",
+                    "description": "Designated administrators of the domain",
+                    "member_count": 2,
+                }
+            ],
+        },
+        "invalid": {
+            "domain": 123,
+            "users": "not-a-list",
+        },
+    },
     "sync-user-domain": {
         "valid": {
             "status": "ok",
             "realm": "ad.example.org",
             "type": "ad",
+            "pve_role": "Administrator",
+            "synced_admins": ["genera@ad.example.org"],
+            "synced_groups": ["admins-ad.example.org"],
         },
         "invalid": {
             "status": 123,
@@ -323,7 +368,18 @@ def test_live_read_action_outputs_match_validate_output_schema(ns8_harness, read
 @pytest.mark.parametrize(
     "write_action,input_payload",
     [
-        ("sync-user-domain", {"domain": "ad.example.org", "enable": True, "default_realm": True}),
+        ("list-domain-principals", {"domain": "ad.example.org", "search": "", "limit": 500}),
+        (
+            "sync-user-domain",
+            {
+                "domain": "ad.example.org",
+                "enable": True,
+                "default_realm": True,
+                "admin_users": ["genera"],
+                "admin_groups": ["Domain Admins", "admins"],
+                "pve_role": "Administrator",
+            },
+        ),
         ("configure-lan-bridge", {"enabled": True, "host_nic": "eth0", "rollback_timeout_sec": 60}),
         ("confirm-lan-bridge", {}),
         (

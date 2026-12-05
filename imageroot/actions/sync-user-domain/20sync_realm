@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Synchronize or remove an NS8 Samba AD / OpenLDAP user domain in Proxmox VE /access/domains.
 
-Performs end-to-end Proxmox AD/LDAP login readiness:
+Performs end-to-end Proxmox AD/LDAP login & ACL readiness:
 1. Opens NS8 host firewall (`10.88.0.0/16` rootful Podman bridge -> `tcp/<ldapproxy_port>`).
 2. Binds NS8 user domain and configures `/access/domains/<realm>` (`sync-defaults-options`, `case-sensitive=0`).
 3. Triggers `pvesh create /access/domains/<realm>/sync --scope both --enable-new 1` to populate `/etc/pve/user.cfg`.
-4. Provisions explicit `admin_users` + resolved `admin_groups` members in `/access/users` and grants
-   `Administrator` on `/` to matching users and synced groups in `/access/acl`.
+4. Accepts `admin_users` and `admin_groups` as either string arrays or comma-separated strings, resolves
+   space-containing AD group members, provisions `<user>@<realm>` in `/access/users`, and grants `pve_role`
+   (default `Administrator`) on `/` (`propagate: True`) to matching users and synced groups in `/access/acl`.
 """
 
 from __future__ import annotations
@@ -32,6 +33,8 @@ if _BIN_DIR not in sys.path:
 import pve_api  # noqa: E402
 
 DEFAULT_ADMIN_GROUPS = "Domain Admins,admins,administrators"
+DEFAULT_PVE_ROLE = "Administrator"
+ALLOWED_PVE_ROLES = ("Administrator", "PVEAdmin", "PVEVMAdmin", "PVEVMUser", "PVEAuditor")
 PODMAN_BRIDGE_SUBNET = "10.88.0.0/16"
 
 
@@ -50,9 +53,20 @@ def _sanitize_realm_id(domain: str) -> str:
     return cleaned
 
 
-def _split_csv(raw_val: str) -> list[str]:
+def _normalize_principal_list(raw_val: Any) -> list[str]:
+    """Normalize either a list of strings or a comma/semicolon-separated string into unique items."""
     items: list[str] = []
-    for part in re.split(r"[,;]", raw_val or ""):
+    if isinstance(raw_val, list):
+        chunks: list[str] = []
+        for elem in raw_val:
+            if elem is not None:
+                chunks.extend(re.split(r"[,;]", str(elem)))
+    elif raw_val is not None:
+        chunks = re.split(r"[,;]", str(raw_val))
+    else:
+        chunks = []
+
+    for part in chunks:
         cleaned = part.strip()
         if cleaned and cleaned not in items:
             items.append(cleaned)
@@ -97,7 +111,6 @@ def _apply_ldapproxy_firewall_rule(port: int, prev_rule: str) -> str:
 
     agent.add_rich_rules([new_rule])
 
-    # Also ensure runtime + permanent rule is active if Podman 4 created a dedicated `podman` zone
     try:
         cp_zones = subprocess.run(
             ["firewall-cmd", "--get-zones"],
@@ -156,7 +169,6 @@ def _resolve_container_reachable_servers(
 
     ctr_name = pve_api.get_container_name(module_id)
 
-    # 1. Inspect container's Podman bridge gateway IP (e.g. 10.88.0.1 on rootful Podman)
     for fmt in (
         "{{.NetworkSettings.Gateway}}",
         "{{range .NetworkSettings.Networks}}{{.Gateway}} {{end}}",
@@ -173,7 +185,6 @@ def _resolve_container_reachable_servers(
         except OSError:
             pass
 
-    # 2. Check host podman0 / cni-podman0 bridge interface IPv4
     for br_dev in ("podman0", "cni-podman0"):
         try:
             cp_br = subprocess.run(
@@ -191,7 +202,6 @@ def _resolve_container_reachable_servers(
         except (OSError, json.JSONDecodeError):
             pass
 
-    # 3. Check NS8 node's WireGuard wg0 IP from Redis (`node/<NODE_ID>/vpn` -> `10.5.4.<NODE_ID>`)
     try:
         rdb = agent.redis_connect()
         wg_ip = rdb.hget(f"node/{node_id}/vpn", "ip_address")
@@ -243,17 +253,44 @@ def _bind_and_load_ns8_domain(domain_name: str) -> dict[str, Any]:
     raise KeyError(f"NS8 user domain {domain_name!r} configuration could not be loaded")
 
 
-def _discover_admin_group_members_via_ns8_ldap(
+def _discover_group_members_via_ns8(
+    domain_name: str,
     dom_cfg: dict[str, Any],
     admin_groups: list[str],
 ) -> list[str]:
     """Resolve members of `admin_groups` (including space-containing AD groups like `Domain Admins`)
-    directly via NS8's host-side `agent.ldapclient.Ldapclient`.
+    via NS8 `cluster/list-domain-groups` and `agent.ldapclient.Ldapclient.get_group`.
     """
     if not admin_groups:
         return []
 
+    wanted_lower = {g.lower() for g in admin_groups if g}
     members: list[str] = []
+
+    # 1. Try NS8 cluster list-domain-groups (`cluster:accountconsumer`)
+    try:
+        res_g = agent.tasks.run(
+            agent_id="cluster",
+            action="list-domain-groups",
+            data={"domain": domain_name},
+            extra={"isNotificationHidden": True},
+        )
+        if isinstance(res_g, dict) and res_g.get("exit_code", 0) == 0:
+            groups_payload = (res_g.get("output") or {}).get("groups", [])
+            for grp in groups_payload if isinstance(groups_payload, list) else []:
+                if not isinstance(grp, dict):
+                    continue
+                gname = str(grp.get("group") or "").strip()
+                if gname.lower() in wanted_lower:
+                    for raw_u in grp.get("users") or []:
+                        uname = raw_u.get("user") if isinstance(raw_u, dict) else str(raw_u)
+                        uname = (uname or "").strip()
+                        if uname and uname not in members:
+                            members.append(uname)
+    except Exception:
+        pass
+
+    # 2. Also query direct host Ldapclient.get_group (AD group member DN resolution)
     try:
         client_ctx = agent.ldapclient.Ldapclient.factory(**dom_cfg)
         with client_ctx as lc:
@@ -271,18 +308,20 @@ def _discover_admin_group_members_via_ns8_ldap(
                         members.append(uname)
     except Exception:
         pass
+
     return members
 
 
 def _sync_realm_users_and_grant_acls(
     module_id: str,
+    domain_name: str,
     realm: str,
+    pve_role: str,
     dom_cfg: dict[str, Any],
     admin_users: list[str],
     admin_groups: list[str],
-) -> None:
-    """Sync realm users/groups into `/etc/pve/user.cfg` and grant `Administrator` on `/`."""
-    # 1. Trigger Proxmox native LDAP/AD realm sync (`--scope both --enable-new 1`)
+) -> tuple[list[str], list[str]]:
+    """Sync realm users/groups into `/etc/pve/user.cfg` and grant `pve_role` on `/`."""
     pve_api.pvesh_create(
         f"/access/domains/{realm}/sync",
         params={"scope": "both", "enable-new": True},
@@ -290,18 +329,18 @@ def _sync_realm_users_and_grant_acls(
         raise_on_error=False,
     )
 
-    # 2. Merge explicit admin_users + members resolved from NS8 AD/LDAP admin_groups
     effective_users: list[str] = []
     for raw_u in admin_users:
         short_u = raw_u.split("@", 1)[0].strip()
         if short_u and short_u not in effective_users:
             effective_users.append(short_u)
 
-    for discovered_u in _discover_admin_group_members_via_ns8_ldap(dom_cfg, admin_groups):
+    for discovered_u in _discover_group_members_via_ns8(domain_name, dom_cfg, admin_groups):
         short_u = discovered_u.split("@", 1)[0].strip()
         if short_u and short_u not in effective_users:
             effective_users.append(short_u)
 
+    synced_admins: list[str] = []
     if effective_users:
         existing_users_raw = pve_api.pvesh_get(
             "/access/users",
@@ -337,14 +376,15 @@ def _sync_realm_users_and_grant_acls(
                 params={
                     "path": "/",
                     "users": userid,
-                    "roles": "Administrator",
+                    "roles": pve_role,
                     "propagate": True,
                 },
                 module_id=module_id,
                 raise_on_error=False,
             )
+            synced_admins.append(userid)
 
-    # 3. Grant Administrator on `/` to any synced Proxmox groups matching `admin_groups` (`<group>-<realm>`)
+    synced_groups: list[str] = []
     if admin_groups:
         existing_groups_raw = pve_api.pvesh_get(
             "/access/groups",
@@ -371,12 +411,15 @@ def _sync_realm_users_and_grant_acls(
                     params={
                         "path": "/",
                         "groups": gid,
-                        "roles": "Administrator",
+                        "roles": pve_role,
                         "propagate": True,
                     },
                     module_id=module_id,
                     raise_on_error=False,
                 )
+                synced_groups.append(gid)
+
+    return synced_admins, synced_groups
 
 
 def main() -> None:
@@ -388,14 +431,27 @@ def main() -> None:
     enable = bool(data.get("enable", False))
     default_realm = bool(data.get("default_realm", False))
 
-    admin_users_raw = str(
-        data["admin_users"] if "admin_users" in data else os.environ.get("ADMIN_USERS", "")
+    if "admin_users" in data:
+        admin_user_list = _normalize_principal_list(data["admin_users"])
+    else:
+        admin_user_list = _normalize_principal_list(os.environ.get("ADMIN_USERS", ""))
+
+    if "admin_groups" in data:
+        admin_group_list = _normalize_principal_list(data["admin_groups"])
+    else:
+        admin_group_list = _normalize_principal_list(os.environ.get("ADMIN_GROUPS", DEFAULT_ADMIN_GROUPS))
+
+    pve_role = str(
+        data.get("pve_role") or os.environ.get("PVE_ROLE") or DEFAULT_PVE_ROLE
     ).strip()
-    admin_groups_raw = str(
-        data["admin_groups"]
-        if "admin_groups" in data
-        else os.environ.get("ADMIN_GROUPS", DEFAULT_ADMIN_GROUPS)
-    ).strip()
+    if pve_role not in ALLOWED_PVE_ROLES:
+        agent.set_status("validation-failed")
+        json.dump(
+            [{"field": "pve_role", "parameter": "pve_role", "value": pve_role, "error": "invalid_pve_role"}],
+            sys.stdout,
+        )
+        sys.exit(2)
+
     prev_rich_rule = os.environ.get("LDAPPROXY_RICH_RULE", "")
 
     if enable and not domain:
@@ -442,7 +498,14 @@ def main() -> None:
         agent.dump_env()
 
         json.dump(
-            {"status": "ok", "realm": realm, "type": realm_type if realm_type in ("ad", "ldap") else "ad"},
+            {
+                "status": "ok",
+                "realm": realm,
+                "type": realm_type if realm_type in ("ad", "ldap") else "ad",
+                "pve_role": pve_role,
+                "synced_admins": [],
+                "synced_groups": [],
+            },
             sys.stdout,
         )
         sys.stdout.write("\n")
@@ -465,14 +528,12 @@ def main() -> None:
     is_local_ldapproxy = raw_host.lower() in ("127.0.0.1", "localhost", "::1")
     server1, server2 = _resolve_container_reachable_servers(raw_host, module_id, node_id)
 
-    # ns8-ldapproxy terminates upstream LDAPS and exposes plain LDAP on its local stream port
     use_tls = False if is_local_ldapproxy else bool(dom_cfg.get("tls", False))
     port = int(dom_cfg.get("port") or (636 if use_tls else 389))
     base_dn = str(dom_cfg.get("user_dn") or dom_cfg.get("base_dn") or "").strip()
     bind_dn = str(dom_cfg.get("bind_dn") or "").strip()
     bind_password = str(dom_cfg.get("bind_password") or "")
 
-    # Open NS8 host firewall for rootful Podman (10.88.0.0/16) -> host ldapproxy port BEFORE syncing!
     if is_local_ldapproxy:
         active_rich_rule = _apply_ldapproxy_firewall_rule(port, prev_rich_rule)
     else:
@@ -514,24 +575,40 @@ def main() -> None:
         create_params = {"realm": realm, "type": realm_type, **params}
         pve_api.pvesh_create("/access/domains", params=create_params, module_id=module_id)
 
-    _sync_realm_users_and_grant_acls(
+    synced_admins, synced_groups = _sync_realm_users_and_grant_acls(
         module_id=module_id,
+        domain_name=domain,
         realm=realm,
+        pve_role=pve_role,
         dom_cfg=dom_cfg,
-        admin_users=_split_csv(admin_users_raw),
-        admin_groups=_split_csv(admin_groups_raw),
+        admin_users=admin_user_list,
+        admin_groups=admin_group_list,
     )
+
+    admin_users_csv = ",".join(admin_user_list)
+    admin_groups_csv = ",".join(admin_group_list)
 
     agent.set_env("USER_DOMAIN", domain)
     agent.set_env("AD_SYNC_ENABLED", "True")
     agent.set_env("PVE_REALM", realm)
     agent.set_env("PVE_REALM_TYPE", realm_type)
-    agent.set_env("ADMIN_USERS", admin_users_raw)
-    agent.set_env("ADMIN_GROUPS", admin_groups_raw)
+    agent.set_env("PVE_ROLE", pve_role)
+    agent.set_env("ADMIN_USERS", admin_users_csv)
+    agent.set_env("ADMIN_GROUPS", admin_groups_csv)
     agent.set_env("LDAPPROXY_RICH_RULE", active_rich_rule)
     agent.dump_env()
 
-    json.dump({"status": "ok", "realm": realm, "type": realm_type}, sys.stdout)
+    json.dump(
+        {
+            "status": "ok",
+            "realm": realm,
+            "type": realm_type,
+            "pve_role": pve_role,
+            "synced_admins": synced_admins,
+            "synced_groups": synced_groups,
+        },
+        sys.stdout,
+    )
     sys.stdout.write("\n")
 
 

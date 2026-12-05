@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "sync-user-domain input",
-  "description": "Synchronize or remove an NS8 Samba AD / OpenLDAP user domain in Proxmox VE /access/domains with user/group sync and Administrator ACLs",
+  "description": "Synchronize or remove an NS8 Samba AD / OpenLDAP user domain in Proxmox VE /access/domains with user/group sync and role ACLs",
   "type": "object",
   "required": [
     "domain",
@@ -23,16 +23,47 @@
       "title": "Set as default login realm in Proxmox VE"
     },
     "admin_users": {
-      "type": "string",
-      "title": "Admin Users (Administrator role)",
-      "description": "Comma-separated AD/LDAP usernames granted Proxmox Administrator role on /",
-      "default": ""
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ],
+      "title": "Admin Users",
+      "description": "Array of usernames or comma-separated usernames granted pve_role on /"
     },
     "admin_groups": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ],
+      "title": "Admin Groups",
+      "description": "Array of group names or comma-separated group names granted pve_role on /"
+    },
+    "pve_role": {
       "type": "string",
-      "title": "Admin Groups (Administrator role)",
-      "description": "Comma-separated AD/LDAP group names granted Proxmox Administrator role on /",
-      "default": "Domain Admins,admins,administrators"
+      "enum": [
+        "Administrator",
+        "PVEAdmin",
+        "PVEVMAdmin",
+        "PVEVMUser",
+        "PVEAuditor"
+      ],
+      "default": "Administrator",
+      "title": "Proxmox VE ACL Role",
+      "description": "Proxmox VE role granted on / to selected AD/LDAP users and groups"
     }
   },
   "additionalProperties": false

@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "sync-user-domain output",
-  "description": "Result of synchronizing an NS8 user domain into Proxmox VE /access/domains",
+  "description": "Result of synchronizing an NS8 user domain and role ACLs into Proxmox VE",
   "type": "object",
   "required": [
     "status",
@@ -24,6 +24,28 @@
         "ad",
         "ldap"
       ]
+    },
+    "pve_role": {
+      "type": "string",
+      "enum": [
+        "Administrator",
+        "PVEAdmin",
+        "PVEVMAdmin",
+        "PVEVMUser",
+        "PVEAuditor"
+      ]
+    },
+    "synced_admins": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "synced_groups": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     }
   },
   "additionalProperties": false

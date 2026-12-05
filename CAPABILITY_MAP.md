@@ -14,7 +14,7 @@
 3. **Traefik Ingress & Emergency Console Access:** Dedicated HTTPS Traefik route (`https://127.0.0.1:${TCP_PORT}`, `skip_cert_verify: True`) supporting WebSockets for noVNC and xterm.js, plus an optional firewall-gated host port `8006/tcp` (`emergency_port_enabled`).
 4. **NS8 User-Domain Sync & Backup Separation Guard:**
    - Dedicated internal API token (`ns8-agent@pam!ns8`) stored in `/var/lib/pve-cluster/ns8-api.token` (`0600`).
-   - 1-click synchronization of NS8 Samba AD / OpenLDAP user domains into Proxmox `/access/domains`.
+   - 1-click synchronization of NS8 Samba AD / OpenLDAP user domains into Proxmox `/access/domains`, with live AD/LDAP user & group search pickers (`list-domain-principals`) and Proxmox role assignment (`pve_role`).
    - Strict Restic separation: NS8 Restic backs up **only** Proxmox cluster/node configuration (`config.db`, keys, module environment); raw VM/LXC disks in `/var/lib/vz` are excluded.
    - **VM-Backup-Warnampel:** Active UI warning whenever Proxmox `/cluster/backup` has zero scheduled `vzdump`/PBS backup jobs.
 5. **2-Stage Safe VM Networking:**
@@ -39,7 +39,7 @@
 | Capability Domain | Specification | Container / Backend Artifacts | Cockpit UI View | Automated Tests |
 | :--- | :--- | :--- | :--- | :--- |
 | **Core Runtime, Traefik & Lifecycle** | [`specs/SPEC-core-runtime.md`](specs/SPEC-core-runtime.md) | `pve-container/*`, `Containerfile`, `imageroot/systemd/system/proxmox-ve.service`, `imageroot/actions/{create-module,configure-module,get-configuration,restore-module,clone-module,destroy-module}` | `Status.vue`, `Settings.vue`, `About.vue` | `tests/test_ns8_rules_audit.py`, `tests/test_core_actions.py`, `tests/test_json_schemas.py` |
-| **Identity Sync & VM-Backup-Guard** | [`specs/SPEC-identity-and-backup-guard.md`](specs/SPEC-identity-and-backup-guard.md) | `pve-container/ns8-pve-apitoken.*`, `imageroot/bin/pve_api.py`, `imageroot/etc/state-include.conf`, `imageroot/bin/module-dump-state`, `imageroot/actions/sync-user-domain` | `Status.vue` (Warnampel), `Settings.vue` (AD/LDAP Realm) | `tests/test_core_actions.py`, `tests/test_ns8_rules_audit.py` |
+| **Identity Sync & VM-Backup-Guard** | [`specs/SPEC-identity-and-backup-guard.md`](specs/SPEC-identity-and-backup-guard.md) | `pve-container/ns8-pve-apitoken.*`, `imageroot/bin/pve_api.py`, `imageroot/etc/state-include.conf`, `imageroot/bin/module-dump-state`, `imageroot/actions/{list-domain-principals,sync-user-domain}` | `Status.vue` (Warnampel), `Settings.vue` (AD/LDAP Search & Role) | `tests/test_core_actions.py`, `tests/test_ns8_rules_audit.py` |
 | **2-Stage Host-LAN-Bridge & Rollback** | [`specs/SPEC-host-lan-bridge.md`](specs/SPEC-host-lan-bridge.md) | `imageroot/bin/host_ops.py`, `imageroot/bin/ns8-pve-bridge-rollback.sh`, `imageroot/actions/{get-network-config,configure-lan-bridge,confirm-lan-bridge}` | `Networking.vue`, `Status.vue` | `tests/test_host_lan_bridge.py`, `tests/test_json_schemas.py` |
 | **Host-ZFS Storage & Secure Boot Guard** | [`specs/SPEC-host-zfs-storage.md`](specs/SPEC-host-zfs-storage.md) | `imageroot/bin/host_ops.py`, `imageroot/actions/{get-zfs-status,configure-zfs}` | `StorageZfs.vue`, `Status.vue` | `tests/test_host_zfs.py`, `tests/test_json_schemas.py` |
 | **2-Stage Multi-Node WireGuard Mesh** | [`specs/SPEC-multi-node-mesh.md`](specs/SPEC-multi-node-mesh.md) | `imageroot/bin/host_ops.py`, `imageroot/actions/{get-multinode-status,configure-multinode}` | `MultiNode.vue`, `Status.vue` | `tests/test_multinode_mesh.py`, `tests/test_json_schemas.py` |
