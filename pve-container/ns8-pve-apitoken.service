@@ -1,0 +1,15 @@
+[Unit]
+Description=NethServer 8 Proxmox VE API Token and Default Storage Bootstrap
+After=pve-cluster.service pvedaemon.service pveproxy.service
+Wants=pve-cluster.service pvedaemon.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/default/ns8-pve
+ExecStart=/usr/local/sbin/ns8-pve-apitoken.sh
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

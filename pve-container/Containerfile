@@ -1,0 +1,131 @@
+# Proxmox VE 8 Userspace Runtime Container for NethServer 8 (rootfull Podman)
+# Runs directly on the NS8 host kernel (/dev/kvm) without a nested hypervisor VM.
+
+FROM docker.io/library/debian:bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    container=podman \
+    LANG=C.UTF-8
+
+# 1. Install base systemd, networking, FUSE, and repository prerequisites
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        systemd \
+        systemd-sysv \
+        dbus \
+        ca-certificates \
+        curl \
+        gnupg \
+        iproute2 \
+        iptables \
+        nftables \
+        bridge-utils \
+        procps \
+        psmisc \
+        socat \
+        sqlite3 \
+        jq \
+        fuse3 \
+        kmod \
+        openssh-server \
+        locales && \
+    rm -rf /var/lib/apt/lists/*
+
+# 2. Configure official Proxmox VE 8 (Bookworm) No-Subscription repository
+#    and prevent service auto-start / live network reloads during OCI image build
+RUN curl -fsSL https://enterprise.proxmox.com/debian/proxmox-release-bookworm.gpg \
+        -o /etc/apt/trusted.gpg.d/proxmox-release-bookworm.gpg && \
+    chmod 0644 /etc/apt/trusted.gpg.d/proxmox-release-bookworm.gpg && \
+    echo "deb http://download.proxmox.com/debian/pve bookworm pve-no-subscription" \
+        > /etc/apt/sources.list.d/pve-no-subscription.list && \
+    printf 'path-include=/usr/share/doc/pve-manager/*\n' > /etc/dpkg/dpkg.cfg.d/99-pve-aplinfo && \
+    mkdir -p /usr/share/doc/pve-manager && \
+    touch /usr/share/doc/pve-manager/aplinfo.dat /proxmox_install_mode && \
+    printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d && \
+    chmod 0755 /usr/sbin/policy-rc.d && \
+    echo "postfix postfix/main_mailer_type select Local only" | debconf-set-selections && \
+    echo "postfix postfix/mailname string pve-node1.proxmox.internal" | debconf-set-selections && \
+    echo "samba-common samba-common/workgroup string WORKGROUP" | debconf-set-selections && \
+    echo "samba-common samba-common/dhcp boolean false" | debconf-set-selections && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+        pve-manager \
+        qemu-server \
+        pve-container \
+        pve-cluster \
+        corosync \
+        pve-firewall \
+        proxmox-backup-client \
+        novnc-pve \
+        pve-xtermjs \
+        proxmox-widget-toolkit \
+        pve-docs \
+        pve-i18n \
+        lxc-pve \
+        lxcfs \
+        vzdump \
+        ifupdown2 \
+        zfsutils-linux && \
+    rm -f /proxmox_install_mode \
+          /usr/sbin/policy-rc.d \
+          /etc/apt/sources.list.d/pve-enterprise.list \
+          /etc/apt/sources.list.d/ceph.list && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+# 3. Mask host-hardware systemd units that must not run inside a rootful container
+RUN systemctl mask \
+        systemd-remount-fs.service \
+        dev-hugepages.mount \
+        sys-kernel-config.mount \
+        sys-kernel-debug.mount \
+        sys-fs-fuse-connections.mount \
+        systemd-udevd.service \
+        systemd-udevd-control.socket \
+        systemd-udevd-kernel.socket \
+        systemd-modules-load.service \
+        getty@tty1.service \
+        console-getty.service
+
+# 4. Pre-create persistent mountpoint directories and LXC SELinux compatibility snippet
+RUN mkdir -p \
+        /var/lib/pve-cluster \
+        /var/lib/vz/images \
+        /var/lib/vz/template/iso \
+        /var/lib/vz/template/cache \
+        /var/lib/vz/dump \
+        /var/lib/vz/snippets \
+        /etc/network/interfaces.d \
+        /usr/share/lxc/config/common.conf.d && \
+    printf '# NS8 Rocky Linux 9 / SELinux host compatibility for LXC guests\nlxc.apparmor.profile = unconfined\n' \
+        > /usr/share/lxc/config/common.conf.d/99-ns8-unconfined.conf
+
+# 5. Install NS8 pre-init (deterministic pmxcfs IP + NAT vmbr0) and API token bootstrap units
+COPY ns8-pve-preinit.sh /usr/local/sbin/ns8-pve-preinit.sh
+COPY ns8-pve-apitoken.sh /usr/local/sbin/ns8-pve-apitoken.sh
+COPY ns8-pve-preinit.service /etc/systemd/system/ns8-pve-preinit.service
+COPY ns8-pve-apitoken.service /etc/systemd/system/ns8-pve-apitoken.service
+
+RUN sed -i 's/\r$//' \
+        /usr/local/sbin/ns8-pve-preinit.sh \
+        /usr/local/sbin/ns8-pve-apitoken.sh \
+        /etc/systemd/system/ns8-pve-preinit.service \
+        /etc/systemd/system/ns8-pve-apitoken.service && \
+    chmod 0755 \
+        /usr/local/sbin/ns8-pve-preinit.sh \
+        /usr/local/sbin/ns8-pve-apitoken.sh && \
+    chmod 0644 \
+        /etc/systemd/system/ns8-pve-preinit.service \
+        /etc/systemd/system/ns8-pve-apitoken.service && \
+    systemctl enable ns8-pve-preinit.service ns8-pve-apitoken.service
+
+EXPOSE 8006
+
+LABEL org.opencontainers.image.source="https://github.com/BLS-ISP/ns8-proxmox" \
+      org.opencontainers.image.title="NethServer 8 Proxmox VE 8 Runtime" \
+      org.opencontainers.image.description="Debian 12 systemd container running Proxmox VE 8 userspace on NS8 host KVM" \
+      org.opencontainers.image.vendor="BLS-ISP" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later"
+
+STOPSIGNAL SIGRTMIN+3
+ENTRYPOINT ["/sbin/init"]

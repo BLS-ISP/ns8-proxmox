@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "sync-user-domain input",
+  "description": "Synchronize or remove an NS8 Samba AD / OpenLDAP user domain in Proxmox VE /access/domains",
+  "type": "object",
+  "required": [
+    "domain",
+    "enable",
+    "default_realm"
+  ],
+  "properties": {
+    "domain": {
+      "type": "string",
+      "title": "NS8 User Domain",
+      "description": "Name of the NS8 user domain (e.g. ad.example.org)"
+    },
+    "enable": {
+      "type": "boolean",
+      "title": "Enable Proxmox realm integration"
+    },
+    "default_realm": {
+      "type": "boolean",
+      "title": "Set as default login realm in Proxmox VE"
+    }
+  },
+  "additionalProperties": false
+}

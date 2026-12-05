@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+#
+# Copyright (C) 2026 NethServer Community
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+"""Apply or tear down Host-LAN-Bridge (br-pve0 -> vmbr1) with 60s dead-man's-switch rollback."""
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+BIN_DIR = str(Path(__file__).resolve().parents[2] / "bin")
+if BIN_DIR not in sys.path:
+    sys.path.insert(0, BIN_DIR)
+
+import agent  # noqa: E402
+import host_ops  # noqa: E402
+
+
+def main() -> None:
+    data = agent.read_input() or {}
+    enabled = bool(data.get("enabled", False))
+    host_nic = str(data.get("host_nic", "") or "").strip()
+    raw_timeout = data.get("rollback_timeout_sec", host_ops.DEFAULT_ROLLBACK_TIMEOUT)
+    try:
+        timeout_sec = int(raw_timeout) if raw_timeout else host_ops.DEFAULT_ROLLBACK_TIMEOUT
+    except (TypeError, ValueError):
+        timeout_sec = host_ops.DEFAULT_ROLLBACK_TIMEOUT
+    timeout_sec = max(10, min(timeout_sec, 600))
+
+    module_id = host_ops.get_module_id()
+    bridge_name = host_ops.DEFAULT_BRIDGE_NAME
+
+    if not enabled:
+        host_ops.cancel_bridge_rollback_timer(module_id)
+        host_ops.restore_host_nic_from_bridge(
+            host_nic=host_nic,
+            bridge_name=bridge_name,
+            module_id=module_id,
+        )
+        agent.set_env("NETWORK_MODE", "nat")
+        agent.set_env("BRIDGE_NAME", "")
+        agent.set_env("BRIDGED_NIC", "")
+        agent.set_env("BRIDGE_ROLLBACK_PENDING", "False")
+        agent.set_env("BRIDGE_ROLLBACK_DEADLINE", "0")
+        agent.dump_env()
+        os.environ["NETWORK_MODE"] = "nat"
+        os.environ["BRIDGE_NAME"] = ""
+        os.environ["BRIDGED_NIC"] = ""
+        os.environ["BRIDGE_ROLLBACK_PENDING"] = "False"
+        os.environ["BRIDGE_ROLLBACK_DEADLINE"] = "0"
+
+        json.dump(
+            {
+                "status": "nat_restored",
+                "bridge_name": "",
+                "rollback_deadline_epoch": 0,
+            },
+            fp=sys.stdout,
+        )
+        return
+
+    if not host_nic or not host_ops.SAFE_IDENTIFIER_RE.match(host_nic) or host_nic == "lo":
+        agent.set_status("validation-failed")
+        json.dump(
+            [
+                {
+                    "field": "host_nic",
+                    "parameter": "host_nic",
+                    "value": host_nic,
+                    "error": "invalid_host_nic",
+                    "description": "A valid physical or bond host network interface (e.g. eth0, eno1) is required.",
+                }
+            ],
+            fp=sys.stdout,
+        )
+        sys.exit(2)
+
+    backup = host_ops.backup_nic_profile(host_nic, module_id=module_id)
+    orig_con_name = str(backup.get("orig_con_name", "") or "")
+    deadline_epoch = int(time.time()) + timeout_sec
+
+    # Persist rollback-pending metadata BEFORE modifying host NIC so rollback has full state
+    agent.set_env("NETWORK_MODE", "lan-bridge")
+    agent.set_env("BRIDGE_NAME", bridge_name)
+    agent.set_env("BRIDGED_NIC", host_nic)
+    agent.set_env("ORIG_NM_CONNECTION", orig_con_name)
+    agent.set_env("BRIDGE_ROLLBACK_PENDING", "True")
+    agent.set_env("BRIDGE_ROLLBACK_DEADLINE", str(deadline_epoch))
+    agent.dump_env()
+    os.environ["NETWORK_MODE"] = "lan-bridge"
+    os.environ["BRIDGE_NAME"] = bridge_name
+    os.environ["BRIDGED_NIC"] = host_nic
+    os.environ["ORIG_NM_CONNECTION"] = orig_con_name
+    os.environ["BRIDGE_ROLLBACK_PENDING"] = "True"
+    os.environ["BRIDGE_ROLLBACK_DEADLINE"] = str(deadline_epoch)
+
+    timer_ok, timer_err = host_ops.schedule_bridge_rollback_timer(
+        host_nic=host_nic,
+        timeout_sec=timeout_sec,
+        orig_con_name=orig_con_name,
+        module_id=module_id,
+    )
+    if not timer_ok:
+        agent.set_env("NETWORK_MODE", "nat")
+        agent.set_env("BRIDGE_NAME", "")
+        agent.set_env("BRIDGED_NIC", "")
+        agent.set_env("BRIDGE_ROLLBACK_PENDING", "False")
+        agent.set_env("BRIDGE_ROLLBACK_DEADLINE", "0")
+        agent.dump_env()
+        print(f"Refusing to modify {host_nic}: failed to arm rollback timer: {timer_err}", file=sys.stderr)
+        sys.exit(1)
+
+    host_ops.create_host_lan_bridge(
+        host_nic=host_nic,
+        backup=backup,
+        bridge_name=bridge_name,
+        module_id=module_id,
+    )
+
+    json.dump(
+        {
+            "status": "pending_confirmation",
+            "bridge_name": bridge_name,
+            "rollback_deadline_epoch": deadline_epoch,
+        },
+        fp=sys.stdout,
+    )
+
+
+if __name__ == "__main__":
+    main()

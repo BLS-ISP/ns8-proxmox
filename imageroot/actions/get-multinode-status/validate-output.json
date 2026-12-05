@@ -1,0 +1,76 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "get-multinode-status output",
+  "description": "NS8 WireGuard (wg0) multi-node peer discovery, live RTT measurements, and current topology mode.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "local_node_id",
+    "local_pve_ip",
+    "local_wg_ip",
+    "mode",
+    "cluster_name",
+    "pdm_url",
+    "peers"
+  ],
+  "properties": {
+    "local_node_id": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "local_pve_ip": {
+      "type": "string"
+    },
+    "local_wg_ip": {
+      "type": "string"
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["standalone", "corosync-lan", "wan-federation"]
+    },
+    "cluster_name": {
+      "type": "string"
+    },
+    "pdm_url": {
+      "type": "string"
+    },
+    "peers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "node_id",
+          "wg_ip",
+          "pve_overlay_ip",
+          "rtt_ms",
+          "recommended_mode",
+          "reachable"
+        ],
+        "properties": {
+          "node_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "wg_ip": {
+            "type": "string"
+          },
+          "pve_overlay_ip": {
+            "type": "string"
+          },
+          "rtt_ms": {
+            "type": "number",
+            "minimum": 0
+          },
+          "recommended_mode": {
+            "type": "string",
+            "enum": ["corosync-lan", "wan-federation"]
+          },
+          "reachable": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}

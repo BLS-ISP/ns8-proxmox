@@ -1,0 +1,18 @@
+[Unit]
+Description=NethServer 8 Proxmox VE Pre-Initialization (Deterministic pmxcfs IP, NAT vmbr0, SELinux LXC)
+DefaultDependencies=no
+After=local-fs.target systemd-sysctl.service
+Before=network-pre.target networking.service pve-cluster.service corosync.service pvedaemon.service pveproxy.service pvestatd.service
+RequiredBy=pve-cluster.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/default/ns8-pve
+ExecStart=/usr/local/sbin/ns8-pve-preinit.sh
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=pve-cluster.service

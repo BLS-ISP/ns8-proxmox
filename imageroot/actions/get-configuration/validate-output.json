@@ -1,0 +1,97 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "get-configuration output",
+  "description": "Current ns8-proxmox module configuration, runtime status, AD sync state, and VM-Backup-Warnampel",
+  "type": "object",
+  "required": [
+    "fqdn",
+    "lets_encrypt",
+    "http2https",
+    "emergency_port_enabled",
+    "tcp_port",
+    "pve_node_ip",
+    "pve_hostname",
+    "pve_url",
+    "kvm_available",
+    "pve_running",
+    "user_domain",
+    "ad_sync_enabled",
+    "backup_status"
+  ],
+  "properties": {
+    "fqdn": {
+      "type": "string",
+      "title": "Configured Traefik FQDN"
+    },
+    "lets_encrypt": {
+      "type": "boolean",
+      "title": "Let's Encrypt enabled"
+    },
+    "http2https": {
+      "type": "boolean",
+      "title": "HTTP to HTTPS redirect enabled"
+    },
+    "emergency_port_enabled": {
+      "type": "boolean",
+      "title": "Emergency host port 8006 enabled"
+    },
+    "tcp_port": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535,
+      "title": "Localhost backend TCP port"
+    },
+    "pve_node_ip": {
+      "type": "string",
+      "minLength": 1,
+      "title": "Deterministic Proxmox overlay IP"
+    },
+    "pve_hostname": {
+      "type": "string",
+      "minLength": 1,
+      "title": "Deterministic Proxmox node hostname"
+    },
+    "pve_url": {
+      "type": "string",
+      "title": "External Proxmox VE WebUI URL"
+    },
+    "kvm_available": {
+      "type": "boolean",
+      "title": "Host /dev/kvm hardware virtualization available"
+    },
+    "pve_running": {
+      "type": "boolean",
+      "title": "Proxmox VE container running"
+    },
+    "user_domain": {
+      "type": "string",
+      "title": "Synchronized NS8 user domain"
+    },
+    "ad_sync_enabled": {
+      "type": "boolean",
+      "title": "NS8 AD/LDAP realm synchronization active"
+    },
+    "backup_status": {
+      "type": "object",
+      "required": [
+        "has_backup_jobs",
+        "job_count",
+        "warning_active"
+      ],
+      "properties": {
+        "has_backup_jobs": {
+          "type": "boolean"
+        },
+        "job_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "warning_active": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

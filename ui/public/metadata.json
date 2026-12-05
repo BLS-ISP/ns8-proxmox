@@ -1,0 +1,26 @@
+{
+  "name": "Proxmox VE",
+  "upstream_name": "Proxmox VE 8",
+  "description": {
+    "en": "1-click Proxmox VE KVM/LXC hypervisor with NS8 infrastructure control center (Host-LAN-Bridge, ZFS, WireGuard Multi-Node, AD/LDAP sync, and Backup Guard)",
+    "de": "1-Klick Proxmox-VE-KVM/LXC-Hypervisor mit NS8-Infrastruktur-Schaltzentrale (Host-LAN-Bridge, ZFS, WireGuard-Multi-Node, AD/LDAP-Sync und Backup-Warnampel)"
+  },
+  "categories": [
+    "administration",
+    "network"
+  ],
+  "authors": [
+    {
+      "name": "BLS-ISP",
+      "email": "info@bls-isp.de"
+    }
+  ],
+  "docs": {
+    "documentation_url": "https://github.com/BLS-ISP/ns8-proxmox#readme",
+    "bug_url": "https://github.com/BLS-ISP/ns8-proxmox/issues",
+    "code_url": "https://github.com/BLS-ISP/ns8-proxmox",
+    "terms_url": "https://github.com/BLS-ISP/ns8-proxmox/blob/main/LICENSE",
+    "relnotes_url": "https://github.com/BLS-ISP/ns8-proxmox/releases"
+  },
+  "source": "ghcr.io/bls-isp/proxmox"
+}

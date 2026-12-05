@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+#
+# Copyright (C) 2026 NethServer Community
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+"""Configure 2-stage Proxmox Multi-Node Mesh over NS8 WireGuard (wg0)."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+BIN_DIR = str(Path(__file__).resolve().parents[2] / "bin")
+if BIN_DIR not in sys.path:
+    sys.path.insert(0, BIN_DIR)
+
+import agent  # noqa: E402
+import host_ops  # noqa: E402
+
+
+def _fail_validation(field: str, value: object, error_code: str, description: str) -> None:
+    agent.set_status("validation-failed")
+    json.dump(
+        [
+            {
+                "field": field,
+                "parameter": field,
+                "value": value,
+                "error": error_code,
+                "description": description,
+            }
+        ],
+        fp=sys.stdout,
+    )
+    sys.exit(2)
+
+
+def _derive_wg_ip(ip_addr: str) -> str:
+    """Map 10.254.239.X overlay IP to 10.5.4.X NS8 WireGuard IP if applicable."""
+    if ip_addr.startswith(f"{host_ops.PVE_OVERLAY_SUBNET_PREFIX}."):
+        octet = ip_addr.rsplit(".", 1)[-1]
+        return f"{host_ops.NS8_WG_SUBNET_PREFIX}.{octet}"
+    return ip_addr
+
+
+def main() -> None:
+    data = agent.read_input() or {}
+    mode = str(data.get("mode", "standalone") or "standalone").strip().lower()
+    cluster_name = str(data.get("cluster_name", "") or "").strip()
+    target_peer_pve_ip = str(data.get("target_peer_pve_ip", "") or "").strip()
+    join_fingerprint = str(data.get("join_fingerprint", "") or "").strip()
+    join_token_or_password = str(data.get("join_token_or_password", "") or "")
+    pdm_url = str(data.get("pdm_url", "") or "").strip()
+    allow_high_latency_override = bool(data.get("allow_high_latency_override", False))
+
+    if mode not in ("standalone", "corosync-lan", "wan-federation"):
+        _fail_validation(
+            "mode",
+            mode,
+            "invalid_multinode_mode",
+            "Mode must be 'standalone', 'corosync-lan', or 'wan-federation'.",
+        )
+
+    module_id = host_ops.get_module_id()
+    local_node_id = host_ops.get_node_id()
+    local_pve_ip = (
+        os.environ.get("PVE_NODE_IP", "").strip()
+        or f"{host_ops.PVE_OVERLAY_SUBNET_PREFIX}.{local_node_id}"
+    )
+    local_wg_ip = host_ops.get_local_wg_ip(local_node_id)
+    peers = host_ops.discover_wg_peers(local_node_id=local_node_id, local_wg_ip=local_wg_ip)
+
+    peer_wg_ips = [p["wg_ip"] for p in peers if p.get("wg_ip")]
+    if target_peer_pve_ip:
+        derived_wg = _derive_wg_ip(target_peer_pve_ip)
+        if derived_wg and derived_wg not in peer_wg_ips and derived_wg != local_wg_ip:
+            peer_wg_ips.append(derived_wg)
+
+    # Enforce < 10 ms RTT guard before allowing Corosync LAN cluster formation
+    if mode == "corosync-lan" and not allow_high_latency_override:
+        if target_peer_pve_ip:
+            matched_peer = next(
+                (
+                    p
+                    for p in peers
+                    if p["pve_overlay_ip"] == target_peer_pve_ip or p["wg_ip"] == target_peer_pve_ip
+                ),
+                None,
+            )
+            if matched_peer is not None:
+                reachable = bool(matched_peer["reachable"])
+                rtt_ms = float(matched_peer["rtt_ms"])
+            else:
+                reachable, rtt_ms = host_ops.measure_ping_rtt(target_peer_pve_ip)
+                if not reachable and target_peer_pve_ip.startswith(f"{host_ops.PVE_OVERLAY_SUBNET_PREFIX}."):
+                    reachable, rtt_ms = host_ops.measure_ping_rtt(_derive_wg_ip(target_peer_pve_ip))
+
+            if not reachable or rtt_ms >= host_ops.COROSYNC_MAX_RTT_MS:
+                _fail_validation(
+                    "mode",
+                    mode,
+                    "corosync_latency_too_high",
+                    (
+                        f"Peer {target_peer_pve_ip} RTT is {rtt_ms:.2f} ms (limit < {host_ops.COROSYNC_MAX_RTT_MS:.0f} ms). "
+                        "Corosync clusters over WAN risk pmxcfs quorum loss; use 'wan-federation' instead."
+                    ),
+                )
+        elif peers and all(
+            (not p["reachable"] or float(p["rtt_ms"]) >= host_ops.COROSYNC_MAX_RTT_MS) for p in peers
+        ):
+            worst_rtt = min(float(p["rtt_ms"]) for p in peers)
+            _fail_validation(
+                "mode",
+                mode,
+                "corosync_latency_too_high",
+                (
+                    f"All discovered NS8 WireGuard peers exceed {host_ops.COROSYNC_MAX_RTT_MS:.0f} ms RTT "
+                    f"(min {worst_rtt:.2f} ms). Use 'wan-federation' for autonomous multi-site nodes."
+                ),
+            )
+
+    if mode == "standalone":
+        overlay_active = host_ops.configure_wg_overlay(
+            local_node_id=local_node_id,
+            local_pve_ip=local_pve_ip,
+            local_wg_ip=local_wg_ip,
+            peer_wg_ips=peer_wg_ips,
+            enable=False,
+        )
+        agent.set_env("MULTINODE_MODE", "standalone")
+        agent.set_env("CLUSTER_NAME", "")
+        agent.set_env("PDM_URL", "")
+        agent.set_env("FEDERATION_PEER_IP", "")
+        agent.set_env("OVERLAY_ACTIVE", "False")
+        agent.dump_env()
+        os.environ["MULTINODE_MODE"] = "standalone"
+        os.environ["CLUSTER_NAME"] = ""
+        os.environ["PDM_URL"] = ""
+        os.environ["FEDERATION_PEER_IP"] = ""
+        os.environ["OVERLAY_ACTIVE"] = "False"
+
+        json.dump(
+            {
+                "status": "ok",
+                "mode": "standalone",
+                "overlay_active": bool(overlay_active),
+            },
+            fp=sys.stdout,
+        )
+        return
+
+    overlay_active = host_ops.configure_wg_overlay(
+        local_node_id=local_node_id,
+        local_pve_ip=local_pve_ip,
+        local_wg_ip=local_wg_ip,
+        peer_wg_ips=peer_wg_ips,
+        enable=True,
+    )
+
+    container = host_ops.get_container_name(module_id)
+
+    if mode == "corosync-lan":
+        effective_cluster = cluster_name or "ns8-pve-cluster"
+        if target_peer_pve_ip:
+            join_cmd = [
+                "podman",
+                "exec",
+                "-i",
+                container,
+                "pvecm",
+                "add",
+                target_peer_pve_ip,
+                "--link0",
+                local_pve_ip,
+                "--use_ssh",
+                "0",
+            ]
+            if join_fingerprint:
+                join_cmd.extend(["--fingerprint", join_fingerprint])
+            host_ops.run_cmd(
+                join_cmd,
+                timeout=120,
+                input_text=f"{join_token_or_password}\n" if join_token_or_password else None,
+            )
+        else:
+            host_ops.run_cmd(
+                [
+                    "podman",
+                    "exec",
+                    container,
+                    "pvecm",
+                    "create",
+                    effective_cluster,
+                    "--link0",
+                    local_pve_ip,
+                ],
+                timeout=90,
+            )
+
+        agent.set_env("MULTINODE_MODE", "corosync-lan")
+        agent.set_env("CLUSTER_NAME", effective_cluster)
+        agent.set_env("PDM_URL", "")
+        agent.set_env("FEDERATION_PEER_IP", target_peer_pve_ip)
+        agent.set_env("OVERLAY_ACTIVE", "True")
+        agent.dump_env()
+        os.environ["MULTINODE_MODE"] = "corosync-lan"
+        os.environ["CLUSTER_NAME"] = effective_cluster
+        os.environ["PDM_URL"] = ""
+        os.environ["FEDERATION_PEER_IP"] = target_peer_pve_ip
+        os.environ["OVERLAY_ACTIVE"] = "True"
+
+    elif mode == "wan-federation":
+        # Autonomous site node: keep local single-node pmxcfs quorum intact while provisioning
+        # remote-migrate / PBS / PDM API credentials over the NS8 WireGuard overlay.
+        host_ops.run_pvesh(
+            "create",
+            "/access/users",
+            extra_args=[
+                "--userid",
+                "ns8-federation@pve",
+                "--comment",
+                "NS8 WAN Federation Remote-Migrate & Sync",
+            ],
+            module_id=module_id,
+        )
+        host_ops.run_pvesh(
+            "set",
+            "/access/acl",
+            extra_args=[
+                "--path",
+                "/",
+                "--users",
+                "ns8-federation@pve",
+                "--roles",
+                "Administrator",
+            ],
+            module_id=module_id,
+        )
+        host_ops.run_pvesh(
+            "create",
+            "/access/users/ns8-federation@pve/token/wan-sync",
+            extra_args=["--privsep", "0"],
+            module_id=module_id,
+        )
+
+        fed_meta = {
+            "local_node_id": local_node_id,
+            "local_pve_ip": local_pve_ip,
+            "target_peer_pve_ip": target_peer_pve_ip,
+            "join_fingerprint": join_fingerprint,
+            "pdm_url": pdm_url,
+        }
+        fed_path = host_ops.get_state_dir(module_id) / "wan-federation.json"
+        try:
+            fed_path.write_text(json.dumps(fed_meta, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+        agent.set_env("MULTINODE_MODE", "wan-federation")
+        agent.set_env("CLUSTER_NAME", "")
+        agent.set_env("PDM_URL", pdm_url)
+        agent.set_env("FEDERATION_PEER_IP", target_peer_pve_ip)
+        agent.set_env("OVERLAY_ACTIVE", "True")
+        agent.dump_env()
+        os.environ["MULTINODE_MODE"] = "wan-federation"
+        os.environ["CLUSTER_NAME"] = ""
+        os.environ["PDM_URL"] = pdm_url
+        os.environ["FEDERATION_PEER_IP"] = target_peer_pve_ip
+        os.environ["OVERLAY_ACTIVE"] = "True"
+
+    json.dump(
+        {
+            "status": "ok",
+            "mode": mode,
+            "overlay_active": bool(overlay_active),
+        },
+        fp=sys.stdout,
+    )
+
+
+if __name__ == "__main__":
+    main()

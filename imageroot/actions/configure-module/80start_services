@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Enable and restart the rootful Proxmox VE systemd service."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+
+
+def main() -> int:
+    try:
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+        subprocess.run(["systemctl", "enable", "proxmox-ve.service"], check=False)
+        cp = subprocess.run(["systemctl", "restart", "proxmox-ve.service"], check=False)
+        return cp.returncode
+    except OSError:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

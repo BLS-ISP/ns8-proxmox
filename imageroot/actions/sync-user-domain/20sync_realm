@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Synchronize or remove an NS8 Samba AD / OpenLDAP user domain in Proxmox VE /access/domains."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import sys
+from typing import Any
+
+import agent
+import agent.ldapproxy
+
+_BIN_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "bin")
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
+
+import pve_api  # noqa: E402
+
+
+def _sanitize_realm_id(domain: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", domain.strip())[:32]
+    if cleaned.lower() in ("pam", "pve"):
+        cleaned = f"ns8-{cleaned}"
+    return cleaned
+
+
+def _discover_ns8_domain(domain_name: str) -> dict[str, Any]:
+    ldap_cls = getattr(agent.ldapproxy, "Ldapclient", None)
+    if ldap_cls is not None:
+        factory_fn = getattr(ldap_cls, "factory", None)
+        client = factory_fn() if callable(factory_fn) else ldap_cls()
+        if hasattr(client, "get_domain"):
+            info = client.get_domain(domain_name)
+            if isinstance(info, dict):
+                return info
+
+    # Fallback via NS8 cluster list-user-domains task if needed
+    if hasattr(agent, "tasks"):
+        res = agent.tasks.run(agent_id="cluster", action="list-user-domains", data={})
+        domains = (res or {}).get("output", {}).get("domains", [])
+        for dom in domains:
+            if isinstance(dom, dict) and dom.get("name") == domain_name:
+                return dom
+
+    raise KeyError(f"NS8 user domain {domain_name!r} was not found")
+
+
+def main() -> None:
+    data = agent.read_input() or {}
+    module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
+
+    domain = str(data.get("domain") or os.environ.get("USER_DOMAIN") or "").strip()
+    enable = bool(data.get("enable", False))
+    default_realm = bool(data.get("default_realm", False))
+
+    if enable and not domain:
+        agent.set_status("validation-failed")
+        json.dump(
+            [{"field": "domain", "parameter": "domain", "value": domain, "error": "domain_required"}],
+            sys.stdout,
+        )
+        sys.exit(2)
+
+    realm = _sanitize_realm_id(domain) if domain else (os.environ.get("PVE_REALM") or "")
+    existing_domains = pve_api.pvesh_get(
+        "/access/domains",
+        module_id=module_id,
+        default=[],
+        raise_on_error=False,
+    )
+    if not isinstance(existing_domains, list):
+        existing_domains = []
+
+    if not enable:
+        realm_type = os.environ.get("PVE_REALM_TYPE", "ad") or "ad"
+        for item in existing_domains:
+            if isinstance(item, dict) and item.get("realm") == realm:
+                item_type = str(item.get("type", "")).lower()
+                if item_type in ("ad", "ldap"):
+                    realm_type = item_type
+                break
+
+        if realm and realm.lower() not in ("pam", "pve"):
+            pve_api.pvesh_delete(
+                f"/access/domains/{realm}",
+                module_id=module_id,
+                raise_on_error=False,
+            )
+
+        if hasattr(agent, "unbind_user_domains"):
+            agent.unbind_user_domains()
+
+        agent.set_env("USER_DOMAIN", "")
+        agent.set_env("AD_SYNC_ENABLED", "False")
+        agent.set_env("PVE_REALM", "")
+        agent.dump_env()
+
+        json.dump({"status": "ok", "realm": realm, "type": realm_type if realm_type in ("ad", "ldap") else "ad"}, sys.stdout)
+        sys.stdout.write("\n")
+        return
+
+    try:
+        dom_cfg = _discover_ns8_domain(domain)
+    except KeyError:
+        agent.set_status("validation-failed")
+        json.dump(
+            [{"field": "domain", "parameter": "domain", "value": domain, "error": "domain_not_found"}],
+            sys.stdout,
+        )
+        sys.exit(2)
+
+    schema = str(dom_cfg.get("schema") or "ad").strip().lower()
+    realm_type = "ad" if schema == "ad" else "ldap"
+
+    host = str(dom_cfg.get("host") or "127.0.0.1").strip()
+    port = int(dom_cfg.get("port") or (636 if dom_cfg.get("tls") else 389))
+    base_dn = str(dom_cfg.get("user_dn") or dom_cfg.get("base_dn") or "").strip()
+    bind_dn = str(dom_cfg.get("bind_dn") or "").strip()
+    bind_password = str(dom_cfg.get("bind_password") or "")
+    use_tls = bool(dom_cfg.get("tls", False))
+
+    params: dict[str, Any] = {
+        "server1": host,
+        "port": port,
+        "default": default_realm,
+        "secure": use_tls,
+        "comment": f"Managed by NS8 ns8-proxmox ({domain})",
+    }
+    if realm_type == "ad":
+        params["domain"] = domain
+        if base_dn:
+            params["base_dn"] = base_dn
+    else:
+        params["base_dn"] = base_dn or ",".join(f"dc={part}" for part in domain.split(".") if part)
+        params["user_attr"] = "uid"
+
+    if bind_dn:
+        params["bind_dn"] = bind_dn
+    if bind_password:
+        params["password"] = bind_password
+
+    already_exists = any(
+        isinstance(item, dict) and item.get("realm") == realm
+        for item in existing_domains
+    )
+    if already_exists:
+        pve_api.pvesh_set(f"/access/domains/{realm}", params=params, module_id=module_id)
+    else:
+        create_params = {"realm": realm, "type": realm_type, **params}
+        pve_api.pvesh_create("/access/domains", params=create_params, module_id=module_id)
+
+    if hasattr(agent, "bind_user_domains"):
+        agent.bind_user_domains([domain])
+
+    agent.set_env("USER_DOMAIN", domain)
+    agent.set_env("AD_SYNC_ENABLED", "True")
+    agent.set_env("PVE_REALM", realm)
+    agent.set_env("PVE_REALM_TYPE", realm_type)
+    agent.dump_env()
+
+    json.dump({"status": "ok", "realm": realm, "type": realm_type}, sys.stdout)
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()

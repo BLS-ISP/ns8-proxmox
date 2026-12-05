@@ -1,0 +1,30 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "configure-zfs input",
+  "description": "Install host OpenZFS (with UEFI Secure Boot guard), toggle /dev/zfs passthrough, and manage ZFS pools.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["install_zfs"],
+  "properties": {
+    "install_zfs": {
+      "type": "boolean",
+      "description": "Install OpenZFS kernel/userland packages on the NS8 host and load zfs.ko."
+    },
+    "enable_passthrough": {
+      "type": "boolean",
+      "description": "Expose /dev/zfs to the Proxmox VE container via ZFS_DEVICE_ARGS."
+    },
+    "import_or_create_pool": {
+      "type": "string",
+      "description": "Optional ZFS pool name to import or create."
+    },
+    "disk_device": {
+      "type": "string",
+      "description": "Optional block device path (e.g. /dev/sdb) when creating a new ZFS pool."
+    },
+    "register_in_pve": {
+      "type": "boolean",
+      "description": "Register the ZFS pool as a zfspool storage target in Proxmox VE."
+    }
+  }
+}

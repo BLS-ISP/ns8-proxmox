@@ -1,0 +1,286 @@
+"""Functional tests for core NS8 lifecycle, Traefik, Backup-Guard, and AD/LDAP actions.
+
+Covers:
+- `create-module`: Deterministic `PVE_NODE_IP=10.254.239.<NODE_ID>` & `PVE_HOSTNAME=pve-node<NODE_ID>`,
+  `agent.dump_env()` flush before service enablement.
+- `configure-module`: Hostname collision check (`exit_code == 2` + `validation-failed`),
+  Traefik HTTPS backend (`https://127.0.0.1:${TCP_PORT}`, `skip_cert_verify: True`),
+  conditional emergency port `8006/tcp` firewall + Podman arg toggle, and `dump_env()` ordering.
+- `get-configuration`: VM-Backup-Warnampel (`backup_status.warning_active == True` when 0 PVE
+  backup jobs, `False` when >= 1 job) and `/dev/kvm` detection.
+- `sync-user-domain`: NS8 Samba AD & OpenLDAP realm discovery via `agent.ldapproxy.Ldapclient`
+  and realm registration/removal in Proxmox `/access/domains`.
+- `restore-module`: Environment restoration with `agent.dump_env()` and node-safe overlay IP.
+"""
+
+from __future__ import annotations
+
+import json
+
+
+def _is_truthy_env(val: str | None) -> bool:
+    return str(val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def test_create_module_sets_deterministic_node_ip_and_dumps_env(ns8_harness) -> None:
+    """create-module must compute PVE_NODE_IP=10.254.239.<NODE_ID> and flush dump_env()."""
+    ns8_harness.seed_env(NODE_ID="3", MODULE_ID="proxmox1", TCP_PORT="20045")
+
+    res = ns8_harness.run_action("create-module")
+    assert res.exit_code == 0, f"create-module failed: {res.stderr}"
+    ns8_harness.assert_env_dumped()
+    assert ns8_harness.dump_env_calls >= 1, "create-module must call agent.dump_env()"
+
+    assert ns8_harness.disk_env.get("PVE_NODE_IP") == "10.254.239.3"
+    assert ns8_harness.disk_env.get("PVE_HOSTNAME") == "pve-node3"
+    assert "/var/lib/nethserver/proxmox1/vz" in ns8_harness.disk_env.get("VM_STORAGE_PATH", "")
+    assert not _is_truthy_env(ns8_harness.disk_env.get("EMERGENCY_PORT_ENABLED"))
+
+
+def test_configure_module_hostname_collision_exits_2(ns8_harness) -> None:
+    """01hostname-validation must reject an already-used Traefik FQDN with exit code 2."""
+    ns8_harness.seed_env(
+        PVE_NODE_IP="10.254.239.1",
+        PVE_HOSTNAME="pve-node1",
+        TCP_PORT="20001",
+    )
+    ns8_harness.routes_in_use.add("taken-pve.example.org")
+
+    res = ns8_harness.run_action(
+        "configure-module",
+        input_data={
+            "fqdn": "taken-pve.example.org",
+            "lets_encrypt": True,
+            "http2https": True,
+            "emergency_port_enabled": False,
+        },
+    )
+
+    assert res.exit_code == 2, f"Expected exit code 2 on hostname collision, got {res.exit_code}"
+    assert "validation-failed" in ns8_harness.status_history
+    errors = json.loads(res.stdout)
+    assert isinstance(errors, list) and len(errors) >= 1
+    assert not ns8_harness.traefik_routes, "set-route must NOT execute when 01hostname-validation fails"
+
+
+def test_configure_module_sets_https_traefik_route_with_skip_cert_verify(ns8_harness) -> None:
+    """configure-module must register HTTPS Traefik backend with skip_cert_verify=True for PVE + noVNC."""
+    ns8_harness.seed_env(
+        MODULE_ID="proxmox1",
+        NODE_ID="1",
+        TCP_PORT="20001",
+        PVE_NODE_IP="10.254.239.1",
+        PVE_HOSTNAME="pve-node1",
+    )
+
+    res = ns8_harness.run_action(
+        "configure-module",
+        input_data={
+            "fqdn": "pve.example.org",
+            "lets_encrypt": True,
+            "http2https": True,
+            "emergency_port_enabled": False,
+        },
+    )
+
+    assert res.exit_code == 0, f"configure-module failed: {res.stderr}"
+    ns8_harness.assert_env_dumped()
+
+    route = ns8_harness.traefik_routes.get("proxmox1")
+    assert route is not None, f"Expected Traefik set-route call for proxmox1, calls={ns8_harness.task_calls}"
+    assert route.get("url") == "https://127.0.0.1:20001", (
+        f"Traefik backend URL must point to https://127.0.0.1:${{TCP_PORT}}, got {route.get('url')!r}"
+    )
+    assert route.get("skip_cert_verify") is True, (
+        "Traefik route must set skip_cert_verify=True for Proxmox self-signed TLS & noVNC WebSockets"
+    )
+    assert route.get("host") == "pve.example.org"
+    assert route.get("lets_encrypt") is True
+    assert route.get("http2https") is True
+
+
+def test_configure_module_toggles_emergency_port_8006_and_firewall(ns8_harness) -> None:
+    """Enabling and disabling emergency_port_enabled must toggle EMERGENCY_PORT_ARGS and firewall 8006/tcp."""
+    ns8_harness.seed_env(
+        MODULE_ID="proxmox1",
+        NODE_ID="1",
+        TCP_PORT="20001",
+        PVE_NODE_IP="10.254.239.1",
+        PVE_HOSTNAME="pve-node1",
+    )
+
+    # 1. Enable emergency port 8006
+    res_on = ns8_harness.run_action(
+        "configure-module",
+        input_data={
+            "fqdn": "pve.example.org",
+            "lets_encrypt": False,
+            "http2https": True,
+            "emergency_port_enabled": True,
+        },
+    )
+    assert res_on.exit_code == 0, f"configure-module (emergency=True) failed: {res_on.stderr}"
+    ns8_harness.assert_env_dumped()
+    assert _is_truthy_env(ns8_harness.disk_env.get("EMERGENCY_PORT_ENABLED"))
+    assert "8006:8006" in ns8_harness.disk_env.get("EMERGENCY_PORT_ARGS", ""), (
+        f"Expected 8006:8006 in EMERGENCY_PORT_ARGS when enabled, got {ns8_harness.disk_env}"
+    )
+    fw_on_joined = " ".join(" ".join(c) for c in ns8_harness.firewall_calls)
+    assert "8006" in fw_on_joined, (
+        f"Expected firewall rule opening port 8006/tcp when emergency_port_enabled=True, calls={ns8_harness.firewall_calls}"
+    )
+
+    # 2. Disable emergency port 8006
+    ns8_harness.firewall_calls.clear()
+    res_off = ns8_harness.run_action(
+        "configure-module",
+        input_data={
+            "fqdn": "pve.example.org",
+            "lets_encrypt": False,
+            "http2https": True,
+            "emergency_port_enabled": False,
+        },
+    )
+    assert res_off.exit_code == 0, f"configure-module (emergency=False) failed: {res_off.stderr}"
+    ns8_harness.assert_env_dumped()
+    assert not _is_truthy_env(ns8_harness.disk_env.get("EMERGENCY_PORT_ENABLED"))
+    assert "8006:8006" not in ns8_harness.disk_env.get("EMERGENCY_PORT_ARGS", ""), (
+        "EMERGENCY_PORT_ARGS must be cleared when emergency_port_enabled=False"
+    )
+    fw_off_joined = " ".join(" ".join(c) for c in ns8_harness.firewall_calls)
+    assert "8006" in fw_off_joined or "remove" in fw_off_joined, (
+        f"Expected firewall cleanup for port 8006/tcp when disabled, calls={ns8_harness.firewall_calls}"
+    )
+
+
+def test_get_configuration_backup_warning_traffic_light_and_kvm_check(ns8_harness) -> None:
+    """get-configuration must activate backup_status.warning_active iff 0 PVE backup jobs exist."""
+    ns8_harness.seed_env(
+        MODULE_ID="proxmox1",
+        NODE_ID="1",
+        TCP_PORT="20001",
+        PVE_NODE_IP="10.254.239.1",
+        PVE_HOSTNAME="pve-node1",
+        FQDN="pve.example.org",
+        PVE_FQDN="pve.example.org",
+        TRAEFIK_HOST="pve.example.org",
+        LETS_ENCRYPT="True",
+        HTTP2HTTPS="True",
+        EMERGENCY_PORT_ENABLED="False",
+    )
+
+    # Case A: 0 backup jobs in Proxmox -> warning_active MUST be True
+    ns8_harness.pve_backup_jobs = []
+    ns8_harness.set_kvm_available(True)
+    res_no_jobs = ns8_harness.run_action("get-configuration")
+    assert res_no_jobs.exit_code == 0, f"get-configuration failed: {res_no_jobs.stderr}"
+    cfg_a = res_no_jobs.json_output
+    assert cfg_a["pve_node_ip"] == "10.254.239.1"
+    assert cfg_a["pve_hostname"] == "pve-node1"
+    assert cfg_a["tcp_port"] == 20001
+    assert cfg_a["kvm_available"] is True
+    assert cfg_a["backup_status"] == {
+        "has_backup_jobs": False,
+        "job_count": 0,
+        "warning_active": True,
+    }
+
+    # Case B: >= 1 backup job configured in Proxmox -> warning_active MUST be False
+    ns8_harness.pve_backup_jobs = [
+        {"id": "backup-nightly", "storage": "pbs-nas", "schedule": "02:00", "enabled": 1}
+    ]
+    ns8_harness.set_kvm_available(False)
+    res_with_job = ns8_harness.run_action("get-configuration")
+    assert res_with_job.exit_code == 0
+    cfg_b = res_with_job.json_output
+    assert cfg_b["kvm_available"] is False
+    assert cfg_b["backup_status"] == {
+        "has_backup_jobs": True,
+        "job_count": 1,
+        "warning_active": False,
+    }
+
+
+def test_sync_user_domain_registers_and_removes_ns8_ad_realm(ns8_harness) -> None:
+    """sync-user-domain must bind NS8 Samba AD / OpenLDAP domain into Proxmox /access/domains."""
+    ns8_harness.seed_env(
+        MODULE_ID="proxmox1",
+        PVE_NODE_IP="10.254.239.1",
+        PVE_HOSTNAME="pve-node1",
+    )
+
+    # Enable Samba AD realm sync
+    res_enable = ns8_harness.run_action(
+        "sync-user-domain",
+        input_data={
+            "domain": "ad.example.org",
+            "enable": True,
+            "default_realm": True,
+        },
+    )
+    assert res_enable.exit_code == 0, f"sync-user-domain enable failed: {res_enable.stderr}"
+    ns8_harness.assert_env_dumped()
+    out_enable = res_enable.json_output
+    assert out_enable["status"] == "ok"
+    assert out_enable["type"] in ("ad", "ldap")
+    realm_name = out_enable["realm"]
+    assert realm_name, "Expected non-empty Proxmox realm identifier"
+    assert any(d.get("realm") == realm_name for d in ns8_harness.pve_domains), (
+        f"Expected realm {realm_name!r} to be created in Proxmox /access/domains, got {ns8_harness.pve_domains}"
+    )
+
+    # Disable realm sync -> removes realm cleanly
+    res_disable = ns8_harness.run_action(
+        "sync-user-domain",
+        input_data={
+            "domain": "ad.example.org",
+            "enable": False,
+            "default_realm": False,
+        },
+    )
+    assert res_disable.exit_code == 0, f"sync-user-domain disable failed: {res_disable.stderr}"
+    ns8_harness.assert_env_dumped()
+    assert not any(d.get("realm") == realm_name for d in ns8_harness.pve_domains), (
+        f"Expected realm {realm_name!r} to be removed from Proxmox /access/domains when enable=False"
+    )
+
+
+def test_restore_module_preserves_config_and_recomputes_node_identity(ns8_harness) -> None:
+    """restore-module must copy restored configuration, flush dump_env(), and keep deterministic node IP."""
+    # Simulate restoring onto NODE_ID=2 from a backup taken on node 1
+    ns8_harness.seed_env(
+        MODULE_ID="proxmox2",
+        NODE_ID="2",
+        TCP_PORT="20055",
+    )
+    # Provide previous backup environment in both common NS8 restore conventions:
+    # 1) `original_environment` / `environment.bak` file or `environment` keys
+    # 2) `ORIGINAL_*` / input JSON dict
+    prev_env = {
+        "FQDN": "pve-restored.example.org",
+        "PVE_FQDN": "pve-restored.example.org",
+        "TRAEFIK_HOST": "pve-restored.example.org",
+        "LETS_ENCRYPT": "True",
+        "HTTP2HTTPS": "True",
+        "EMERGENCY_PORT_ENABLED": "False",
+        "PVE_NODE_IP": "10.254.239.1",
+        "PVE_HOSTNAME": "pve-node1",
+    }
+    (ns8_harness.state_dir / "environment.restore").write_text(
+        "\n".join(f"{k}={v}" for k, v in prev_env.items()) + "\n",
+        encoding="utf-8",
+    )
+
+    res = ns8_harness.run_action(
+        "restore-module",
+        input_data={
+            "environment": prev_env,
+            "original_environment": prev_env,
+        },
+    )
+    assert res.exit_code == 0, f"restore-module failed: {res.stderr}"
+    ns8_harness.assert_env_dumped()
+    assert ns8_harness.disk_env.get("PVE_NODE_IP") == "10.254.239.2", (
+        f"Restored module on NODE_ID=2 must use deterministic 10.254.239.2, got {ns8_harness.disk_env.get('PVE_NODE_IP')}"
+    )
+    assert ns8_harness.disk_env.get("PVE_HOSTNAME") == "pve-node2"

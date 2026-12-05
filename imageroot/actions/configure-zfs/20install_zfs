@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+#
+# Copyright (C) 2026 NethServer Community
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+"""Install OpenZFS on NS8 host (with UEFI Secure Boot guard) and configure PVE ZFS storage."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+BIN_DIR = str(Path(__file__).resolve().parents[2] / "bin")
+if BIN_DIR not in sys.path:
+    sys.path.insert(0, BIN_DIR)
+
+import agent  # noqa: E402
+import host_ops  # noqa: E402
+
+
+def _fail_validation(field: str, value: object, error_code: str, description: str) -> None:
+    agent.set_status("validation-failed")
+    json.dump(
+        [
+            {
+                "field": field,
+                "parameter": field,
+                "value": value,
+                "error": error_code,
+                "description": description,
+            }
+        ],
+        fp=sys.stdout,
+    )
+    sys.exit(2)
+
+
+def main() -> None:
+    data = agent.read_input() or {}
+    install_zfs = bool(data.get("install_zfs", False))
+    enable_passthrough = bool(data.get("enable_passthrough", install_zfs))
+    pool_name = str(data.get("import_or_create_pool", "") or "").strip()
+    disk_device = str(data.get("disk_device", "") or "").strip()
+    register_in_pve = bool(data.get("register_in_pve", False))
+
+    module_id = host_ops.get_module_id()
+    secure_boot_enabled = host_ops.detect_secure_boot()
+    zfs_loaded = host_ops.is_zfs_module_loaded()
+    zfs_signed = host_ops.is_zfs_module_signed()
+
+    # Guard against unsigned OpenZFS kernel module installation under UEFI Secure Boot
+    if install_zfs and secure_boot_enabled and not (zfs_loaded or zfs_signed):
+        _fail_validation(
+            "install_zfs",
+            True,
+            "secure_boot_enabled",
+            (
+                "UEFI Secure Boot is enabled on this host and blocks unsigned OpenZFS kernel modules (zfs.ko). "
+                "Disable Secure Boot in UEFI firmware or enroll a Machine Owner Key (MOK) before installing ZFS."
+            ),
+        )
+
+    if pool_name:
+        if (
+            not host_ops.SAFE_POOL_NAME_RE.match(pool_name)
+            or pool_name.lower() in host_ops.RESERVED_ZFS_NAMES
+        ):
+            _fail_validation(
+                "import_or_create_pool",
+                pool_name,
+                "invalid_pool_name",
+                "ZFS pool name must start with a letter, contain only [a-zA-Z0-9_.-], and not be a reserved keyword.",
+            )
+
+    if install_zfs:
+        os_info = host_ops.detect_host_os()
+        ok, err_msg = host_ops.install_host_openzfs(os_info)
+        if not ok:
+            print(err_msg, file=sys.stderr)
+            sys.exit(1)
+
+        mod_res = host_ops.run_cmd(["modprobe", "zfs"], timeout=30)
+        if mod_res.returncode == 0:
+            zfs_loaded = True
+        else:
+            zfs_loaded = host_ops.is_zfs_module_loaded()
+            if not zfs_loaded:
+                if secure_boot_enabled:
+                    _fail_validation(
+                        "install_zfs",
+                        True,
+                        "uefi_secure_boot_blocks_unsigned_zfs",
+                        "modprobe zfs was rejected under UEFI Secure Boot.",
+                    )
+                print(f"Failed to load zfs kernel module: {mod_res.stderr.strip()}", file=sys.stderr)
+                sys.exit(1)
+    elif enable_passthrough and not zfs_loaded:
+        mod_res = host_ops.run_cmd(["modprobe", "zfs"], timeout=30)
+        if mod_res.returncode == 0:
+            zfs_loaded = True
+
+    prev_args = os.environ.get("ZFS_DEVICE_ARGS", "").strip()
+    new_args = "--device=/dev/zfs" if enable_passthrough else ""
+    agent.set_env("ZFS_DEVICE_ARGS", new_args)
+    agent.dump_env()
+    os.environ["ZFS_DEVICE_ARGS"] = new_args
+
+    if new_args != prev_args:
+        host_ops.run_cmd(["systemctl", "restart", "proxmox-ve.service"], timeout=60)
+
+    if pool_name:
+        existing_pools = {p["name"] for p in host_ops.list_zfs_pools(module_id=module_id)}
+        if pool_name not in existing_pools:
+            if disk_device:
+                create_res = host_ops.run_cmd(
+                    [
+                        "zpool",
+                        "create",
+                        "-f",
+                        "-o",
+                        "ashift=12",
+                        "-O",
+                        "compression=lz4",
+                        "-O",
+                        "acltype=posixacl",
+                        "-O",
+                        "xattr=sa",
+                        pool_name,
+                        disk_device,
+                    ],
+                    timeout=120,
+                )
+                if create_res.returncode != 0:
+                    print(f"Failed to create ZFS pool {pool_name}: {create_res.stderr.strip()}", file=sys.stderr)
+                    sys.exit(1)
+            else:
+                import_res = host_ops.run_cmd(["zpool", "import", pool_name], timeout=60)
+                if import_res.returncode != 0:
+                    print(f"Failed to import ZFS pool {pool_name}: {import_res.stderr.strip()}", file=sys.stderr)
+                    sys.exit(1)
+
+        if register_in_pve:
+            ok_st, storages = host_ops.run_pvesh("get", "/storage", module_id=module_id)
+            already_registered = False
+            if ok_st and isinstance(storages, list):
+                for st in storages:
+                    if isinstance(st, dict) and st.get("type") == "zfspool":
+                        if st.get("pool") == pool_name or st.get("storage") in (pool_name, f"zfs-{pool_name}"):
+                            already_registered = True
+                            break
+            if not already_registered:
+                host_ops.run_pvesh(
+                    "create",
+                    "/storage",
+                    extra_args=[
+                        "--storage",
+                        pool_name,
+                        "--type",
+                        "zfspool",
+                        "--pool",
+                        pool_name,
+                        "--content",
+                        "images,rootdir",
+                        "--sparse",
+                        "1",
+                    ],
+                    module_id=module_id,
+                )
+
+    json.dump(
+        {
+            "status": "ok",
+            "zfs_module_loaded": bool(zfs_loaded),
+            "pool": pool_name,
+        },
+        fp=sys.stdout,
+    )
+
+
+if __name__ == "__main__":
+    main()

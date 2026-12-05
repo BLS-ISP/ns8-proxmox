@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Open or close host emergency port 8006/tcp via NS8 node:fwadm when emergency_port_enabled changes."""
+
+from __future__ import annotations
+
+import os
+
+import agent
+import agent.tasks
+
+
+def _to_bool(val: object, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def main() -> None:
+    data = agent.read_input() or {}
+    module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
+    node_id = os.environ.get("NODE_ID", "1").strip() or "1"
+
+    if "emergency_port_enabled" in data:
+        enabled = _to_bool(data["emergency_port_enabled"], False)
+    else:
+        enabled = _to_bool(os.environ.get("EMERGENCY_PORT_ENABLED"), False)
+
+    if hasattr(agent, "resolve_agent_id"):
+        node_agent_id = agent.resolve_agent_id("node") or f"node/{node_id}"
+    else:
+        node_agent_id = f"node/{node_id}"
+
+    service_name = f"{module_id}-pve-emergency"
+
+    if enabled:
+        res = agent.tasks.run(
+            agent_id=node_agent_id,
+            action="add-public-service",
+            data={
+                "service": service_name,
+                "ports": ["8006/tcp"],
+            },
+        )
+        if hasattr(agent, "assert_exp") and isinstance(res, dict) and "exit_code" in res:
+            agent.assert_exp(res["exit_code"] == 0, f"fwadm add-public-service failed: {res.get('error', '')}")
+    else:
+        agent.tasks.run(
+            agent_id=node_agent_id,
+            action="remove-public-service",
+            data={
+                "service": service_name,
+            },
+        )
+
+
+if __name__ == "__main__":
+    main()

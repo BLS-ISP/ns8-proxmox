@@ -1,0 +1,135 @@
+@import "@nethserver/ns8-ui-lib/src/lib-styles/branding";
+
+$feature-flags: (
+  grid-columns-16: true,
+);
+
+@import "carbon-components/scss/globals/scss/styles";
+@import "./variables";
+
+.ns-app {
+  min-height: 100vh;
+  background-color: $ui-background;
+}
+
+.bx--content.ns-app-content {
+  margin-left: 16rem;
+  padding: 2rem;
+  background-color: $ui-background;
+}
+
+@media (max-width: $breakpoint-medium) {
+  .bx--content.ns-app-content {
+    margin-left: 0;
+    padding: 1rem;
+  }
+}
+
+.page-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-bottom: 1.5rem;
+}
+
+.mg-bottom-sm {
+  margin-bottom: 0.5rem !important;
+}
+
+.mg-bottom-md {
+  margin-bottom: 1rem !important;
+}
+
+.mg-bottom-lg {
+  margin-bottom: 2rem !important;
+}
+
+.mg-top-sm {
+  margin-top: 0.5rem !important;
+}
+
+.mg-top-md {
+  margin-top: 1rem !important;
+}
+
+.mg-right-sm {
+  margin-right: 0.5rem !important;
+}
+
+.mg-left-sm {
+  margin-left: 0.5rem !important;
+}
+
+.card-grid {
+  row-gap: 1.5rem;
+}
+
+.ns-card {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.kv-list {
+  width: 100%;
+  margin-top: 0.5rem;
+}
+
+.kv-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0.45rem 0;
+  border-bottom: 1px solid $ui-03;
+  gap: 0.75rem;
+}
+
+.kv-row:last-child {
+  border-bottom: none;
+}
+
+.kv-label {
+  color: $text-02;
+  font-size: 0.875rem;
+}
+
+.kv-value {
+  font-weight: 600;
+  font-size: 0.875rem;
+  text-align: right;
+  word-break: break-all;
+}
+
+.mono {
+  font-family: "IBM Plex Mono", monospace;
+}
+
+.section-tile {
+  padding: 1.5rem;
+  margin-bottom: 1.5rem;
+}
+
+.section-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+}
+
+.section-description {
+  color: $text-02;
+  margin-bottom: 1.25rem;
+  max-width: 52rem;
+  line-height: 1.45;
+}
+
+.button-set-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: center;
+  margin-top: 1.25rem;
+}

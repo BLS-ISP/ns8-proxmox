@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Clean up temporary Proxmox VE config dump directory after NS8 Restic backup completes."""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import shutil
+
+
+def main() -> int:
+    module_id = os.environ.get("MODULE_ID", "proxmox1")
+    state_dir = pathlib.Path(os.environ.get("AGENT_STATE_DIR", ".")).resolve()
+    dump_dir = state_dir / "pve-config-dump"
+    if dump_dir.exists():
+        shutil.rmtree(dump_dir, ignore_errors=True)
+
+    leftover_bak = pathlib.Path(f"/var/lib/nethserver/{module_id}/pve-cluster/config.db.restic-bak")
+    if leftover_bak.is_file():
+        try:
+            leftover_bak.unlink()
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

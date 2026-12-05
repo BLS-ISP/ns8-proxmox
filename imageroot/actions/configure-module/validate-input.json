@@ -1,0 +1,37 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "configure-module input",
+  "description": "Configure Proxmox VE Traefik HTTPS ingress, TLS options, and emergency port 8006",
+  "type": "object",
+  "required": [
+    "fqdn",
+    "lets_encrypt",
+    "http2https",
+    "emergency_port_enabled"
+  ],
+  "properties": {
+    "fqdn": {
+      "type": "string",
+      "title": "Proxmox VE FQDN",
+      "description": "Fully qualified domain name routed via NS8 Traefik to Proxmox VE",
+      "format": "hostname",
+      "minLength": 1
+    },
+    "lets_encrypt": {
+      "type": "boolean",
+      "title": "Let's Encrypt certificate",
+      "description": "Request an automatic Let's Encrypt ACME TLS certificate"
+    },
+    "http2https": {
+      "type": "boolean",
+      "title": "HTTP to HTTPS redirect",
+      "description": "Automatically redirect HTTP requests to HTTPS"
+    },
+    "emergency_port_enabled": {
+      "type": "boolean",
+      "title": "Enable emergency port 8006",
+      "description": "Publish Proxmox VE native HTTPS port 8006/tcp on the host and open NS8 firewall"
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,59 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "get-network-config output",
+  "description": "Current Proxmox VM networking mode, dead-man's-switch state, and host NICs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "mode",
+    "bridge_name",
+    "bridged_nic",
+    "rollback_pending",
+    "rollback_deadline_epoch",
+    "interfaces"
+  ],
+  "properties": {
+    "mode": {
+      "type": "string",
+      "enum": ["nat", "lan-bridge"]
+    },
+    "bridge_name": {
+      "type": "string"
+    },
+    "bridged_nic": {
+      "type": "string"
+    },
+    "rollback_pending": {
+      "type": "boolean"
+    },
+    "rollback_deadline_epoch": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "interfaces": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "mac", "ipv4", "is_default_gw", "operstate"],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "mac": {
+            "type": "string"
+          },
+          "ipv4": {
+            "type": "string"
+          },
+          "is_default_gw": {
+            "type": "boolean"
+          },
+          "operstate": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

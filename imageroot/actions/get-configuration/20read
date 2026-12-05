@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Read ns8-proxmox configuration, /dev/kvm availability, and Proxmox VM-Backup-Warnampel state."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import sys
+
+_BIN_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "bin")
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
+
+import pve_api  # noqa: E402
+
+
+def _env_bool(*keys: str, default: bool = False) -> bool:
+    for key in keys:
+        val = os.environ.get(key)
+        if val is not None and val != "":
+            return val.strip().lower() in ("1", "true", "yes", "on")
+    return default
+
+
+def main() -> None:
+    module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
+    node_id = os.environ.get("NODE_ID", "1").strip() or "1"
+
+    fqdn = (
+        os.environ.get("PVE_FQDN")
+        or os.environ.get("FQDN")
+        or os.environ.get("TRAEFIK_HOST")
+        or ""
+    ).strip()
+
+    lets_encrypt = _env_bool("LETS_ENCRYPT", "TRAEFIK_LETS_ENCRYPT", default=False)
+    http2https = _env_bool("HTTP2HTTPS", "TRAEFIK_HTTP2HTTPS", default=True)
+    emergency_port_enabled = _env_bool("EMERGENCY_PORT_ENABLED", default=False)
+
+    try:
+        tcp_port = int(os.environ.get("TCP_PORT", "20001") or "20001")
+    except ValueError:
+        tcp_port = 20001
+
+    pve_node_ip = (os.environ.get("PVE_NODE_IP") or f"10.254.239.{node_id}").strip()
+    pve_hostname = (os.environ.get("PVE_HOSTNAME") or f"pve-node{node_id}").strip()
+    pve_url = f"https://{fqdn}" if fqdn else ""
+
+    kvm_available = os.path.exists("/dev/kvm")
+    pve_running = pve_api.is_container_running(module_id)
+
+    user_domain = (os.environ.get("USER_DOMAIN") or "").strip()
+    ad_sync_enabled = _env_bool("AD_SYNC_ENABLED", default=False)
+
+    if pve_running:
+        backup_status = pve_api.get_backup_status(module_id)
+    else:
+        backup_status = {
+            "has_backup_jobs": False,
+            "job_count": 0,
+            "warning_active": True,
+        }
+
+    output = {
+        "fqdn": fqdn,
+        "lets_encrypt": lets_encrypt,
+        "http2https": http2https,
+        "emergency_port_enabled": emergency_port_enabled,
+        "tcp_port": tcp_port,
+        "pve_node_ip": pve_node_ip,
+        "pve_hostname": pve_hostname,
+        "pve_url": pve_url,
+        "kvm_available": kvm_available,
+        "pve_running": pve_running,
+        "user_domain": user_domain,
+        "ad_sync_enabled": ad_sync_enabled,
+        "backup_status": backup_status,
+    }
+
+    json.dump(output, sys.stdout)
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()

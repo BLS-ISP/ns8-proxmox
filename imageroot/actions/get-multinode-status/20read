@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+#
+# Copyright (C) 2026 NethServer Community
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+"""Discover NS8 WireGuard (wg0) cluster peers, measure ping RTT, and recommend topology mode."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+BIN_DIR = str(Path(__file__).resolve().parents[2] / "bin")
+if BIN_DIR not in sys.path:
+    sys.path.insert(0, BIN_DIR)
+
+import host_ops  # noqa: E402
+
+
+def main() -> None:
+    local_node_id = host_ops.get_node_id()
+    local_pve_ip = (
+        os.environ.get("PVE_NODE_IP", "").strip()
+        or f"{host_ops.PVE_OVERLAY_SUBNET_PREFIX}.{local_node_id}"
+    )
+    local_wg_ip = host_ops.get_local_wg_ip(local_node_id)
+
+    raw_mode = os.environ.get("MULTINODE_MODE", "standalone").strip().lower()
+    if raw_mode not in ("standalone", "corosync-lan", "wan-federation"):
+        mode = "standalone"
+    else:
+        mode = raw_mode
+
+    cluster_name = os.environ.get("CLUSTER_NAME", "").strip()
+    pdm_url = os.environ.get("PDM_URL", "").strip()
+    peers = host_ops.discover_wg_peers(local_node_id=local_node_id, local_wg_ip=local_wg_ip)
+
+    output = {
+        "local_node_id": local_node_id,
+        "local_pve_ip": local_pve_ip,
+        "local_wg_ip": local_wg_ip,
+        "mode": mode,
+        "cluster_name": cluster_name,
+        "pdm_url": pdm_url,
+        "peers": peers,
+    }
+    json.dump(output, fp=sys.stdout)
+
+
+if __name__ == "__main__":
+    main()

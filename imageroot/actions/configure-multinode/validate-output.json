@@ -1,0 +1,21 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "configure-multinode output",
+  "description": "Result of Multi-Node Mesh configuration over NS8 WireGuard.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "mode", "overlay_active"],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["ok"]
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["standalone", "corosync-lan", "wan-federation"]
+    },
+    "overlay_active": {
+      "type": "boolean"
+    }
+  }
+}

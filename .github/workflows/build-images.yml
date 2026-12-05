@@ -1,0 +1,109 @@
+name: Build and Verify ns8-proxmox Images
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  REPOBASE: ghcr.io/${{ github.repository_owner }}
+
+jobs:
+  verify:
+    name: NS8 Architectural Audit, Python Tests & Cockpit UI Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest jsonschema
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install and build NS8 Cockpit UI
+        working-directory: ui
+        run: |
+          npm install
+          npm run build
+
+      - name: Run Python test and NS8 audit suite
+        run: |
+          python -m pytest tests/ -v
+
+      - name: Upload compiled Cockpit UI dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: cockpit-ui-dist
+          path: ui/dist/
+          if-no-files-found: error
+
+  build-images:
+    name: Build Proxmox VE Runtime & NS8 Module OCI Images
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download compiled Cockpit UI dist
+        uses: actions/download-artifact@v4
+        with:
+          name: cockpit-ui-dist
+          path: ui/dist
+
+      - name: Determine OCI image tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/v}"
+          elif [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            TAG="latest"
+          else
+            TAG="pr-${GITHUB_RUN_NUMBER}"
+          fi
+          REPOBASE_LC="$(echo "${REPOBASE}" | tr '[:upper:]' '[:lower:]')"
+          echo "imagetag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "repobase=${REPOBASE_LC}" >> "${GITHUB_OUTPUT}"
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build (and optionally publish) OCI images
+        env:
+          CONTAINER_ENGINE: docker
+          BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+          REPOBASE: ${{ steps.meta.outputs.repobase }}
+          IMAGETAG: ${{ steps.meta.outputs.imagetag }}
+          TAG_LATEST: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
+          PUBLISH_IMAGES: ${{ github.event_name != 'pull_request' && '1' || '0' }}
+        run: |
+          chmod +x build-images.sh
+          ./build-images.sh

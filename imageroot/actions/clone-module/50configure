@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Configure cloned ns8-proxmox instance with deterministic target node overlay IP and clean route."""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import shutil
+import subprocess
+
+import agent
+
+
+def _parse_node_id(raw: str | None) -> int:
+    try:
+        nid = int((raw or "1").strip())
+    except ValueError:
+        nid = 1
+    return max(1, min(254, nid))
+
+
+def main() -> None:
+    module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
+    node_id = _parse_node_id(os.environ.get("NODE_ID", "1"))
+    vm_storage_path = f"/var/lib/nethserver/{module_id}/vz"
+
+    # Cloned instances start with deterministic node identity and cleared FQDN to avoid route collision
+    agent.set_env("PVE_NODE_IP", f"10.254.239.{node_id}")
+    agent.set_env("PVE_HOSTNAME", f"pve-node{node_id}")
+    agent.set_env("VM_STORAGE_PATH", vm_storage_path)
+    agent.set_env("FQDN", "")
+    agent.set_env("PVE_FQDN", "")
+    agent.set_env("TRAEFIK_HOST", "")
+    agent.set_env("EMERGENCY_PORT_ENABLED", "False")
+    agent.set_env("EMERGENCY_PORT_ARGS", "")
+    agent.set_env("KVM_DEVICE_ARGS", "--device=/dev/kvm" if os.path.exists("/dev/kvm") else "")
+    agent.set_env("VHOST_NET_ARGS", "--device=/dev/vhost-net" if os.path.exists("/dev/vhost-net") else "")
+    agent.dump_env()
+
+    pve_cluster_dir = pathlib.Path(f"/var/lib/nethserver/{module_id}/pve-cluster")
+    try:
+        os.makedirs(vm_storage_path, exist_ok=True)
+        pve_cluster_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+
+    dump_dir = pathlib.Path(os.environ.get("AGENT_STATE_DIR", ".")).resolve() / "pve-config-dump"
+    if dump_dir.is_dir():
+        dumped_db = dump_dir / "config.db"
+        if dumped_db.is_file():
+            try:
+                shutil.copy2(str(dumped_db), str(pve_cluster_dir / "config.db"))
+            except OSError:
+                pass
+        shutil.rmtree(dump_dir, ignore_errors=True)
+
+    try:
+        os.makedirs("/etc/nethserver", exist_ok=True)
+        agent_env_src = os.path.abspath("agent.env")
+        if not os.path.exists(agent_env_src):
+            agent_env_src = f"/var/lib/nethserver/{module_id}/state/agent.env"
+        agent_env_link = "/etc/nethserver/proxmox-ve-agent.env"
+        if os.path.lexists(agent_env_link):
+            os.unlink(agent_env_link)
+        os.symlink(agent_env_src, agent_env_link)
+
+        env_link = "/etc/nethserver/proxmox-ve.env"
+        target_env = os.path.abspath("environment")
+        if os.path.lexists(env_link):
+            os.unlink(env_link)
+        os.symlink(target_env, env_link)
+    except (OSError, NotImplementedError):
+        pass
+
+    try:
+        install_dir = pathlib.Path(os.environ.get("AGENT_INSTALL_DIR") or f"/var/lib/nethserver/{module_id}")
+        unit_src = install_dir / "systemd" / "system" / "proxmox-ve.service"
+        if unit_src.is_file():
+            os.makedirs("/etc/systemd/system", exist_ok=True)
+            pathlib.Path("/etc/systemd/system/proxmox-ve.service").write_bytes(unit_src.read_bytes())
+    except OSError:
+        pass
+
+    try:
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+        subprocess.run(["systemctl", "enable", "proxmox-ve.service"], check=False)
+        subprocess.run(["systemctl", "restart", "proxmox-ve.service"], check=False)
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    main()

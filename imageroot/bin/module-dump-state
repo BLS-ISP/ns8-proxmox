@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Dump Proxmox VE configuration state (pmxcfs config.db, /etc/pve, SSH/SSL keys) for NS8 Restic backup.
+
+Strictly dumps lightweight Proxmox cluster/node configuration ONLY.
+Virtual machine and container disk volumes are intentionally never touched or included.
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import shutil
+import subprocess
+
+
+def _read_env_value(key: str, default: str = "") -> str:
+    if key in os.environ and os.environ[key]:
+        return os.environ[key]
+    env_path = pathlib.Path("environment")
+    if env_path.is_file():
+        for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == key:
+                val = v.strip().strip("\"'")
+                if val:
+                    return val
+    return default
+
+
+def main() -> int:
+    module_id = _read_env_value("MODULE_ID", "proxmox1")
+    container_name = f"{module_id}-pve"
+
+    state_dir = pathlib.Path(os.environ.get("AGENT_STATE_DIR", ".")).resolve()
+    dump_dir = state_dir / "pve-config-dump"
+    if dump_dir.exists():
+        shutil.rmtree(dump_dir)
+    dump_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(dump_dir, 0o700)
+    except OSError:
+        pass
+
+    host_pve_cluster = pathlib.Path(f"/var/lib/nethserver/{module_id}/pve-cluster")
+    host_config_db = host_pve_cluster / "config.db"
+    dest_config_db = dump_dir / "config.db"
+
+    dumped_db = False
+
+    # 1. Try online consistent SQLite backup inside running Proxmox container
+    try:
+        cp = subprocess.run(
+            [
+                "podman",
+                "exec",
+                container_name,
+                "sqlite3",
+                "/var/lib/pve-cluster/config.db",
+                ".backup '/var/lib/pve-cluster/config.db.restic-bak'",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        bak_path = host_pve_cluster / "config.db.restic-bak"
+        if cp.returncode == 0 and bak_path.is_file():
+            shutil.move(str(bak_path), str(dest_config_db))
+            dumped_db = True
+    except OSError:
+        pass
+
+    # 2. Fallback to host sqlite3 online backup if container is stopped
+    if not dumped_db and host_config_db.is_file():
+        try:
+            cp = subprocess.run(
+                [
+                    "sqlite3",
+                    str(host_config_db),
+                    f".backup '{dest_config_db}'",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if cp.returncode == 0 and dest_config_db.is_file():
+                dumped_db = True
+        except OSError:
+            pass
+
+        if not dumped_db:
+            shutil.copy2(str(host_config_db), str(dest_config_db))
+            dumped_db = True
+
+    # 3. Export rendered /etc/pve configs and SSH/SSL keys archive from container if running
+    archive_path = dump_dir / "pve-etc-and-keys.tar.gz"
+    try:
+        cp_tar = subprocess.run(
+            [
+                "podman",
+                "exec",
+                container_name,
+                "tar",
+                "-czf",
+                "-",
+                "--ignore-failed-read",
+                "-C",
+                "/",
+                "etc/pve",
+                "etc/ssh",
+                "root/.ssh",
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if cp_tar.returncode == 0 and cp_tar.stdout:
+            archive_path.write_bytes(cp_tar.stdout)
+            try:
+                os.chmod(archive_path, 0o600)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+    # 4. Copy internal NS8 API token file if present
+    token_src = host_pve_cluster / "ns8-api.token"
+    if token_src.is_file():
+        token_dst = dump_dir / "ns8-api.token"
+        shutil.copy2(str(token_src), str(token_dst))
+        try:
+            os.chmod(token_dst, 0o600)
+        except OSError:
+            pass
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

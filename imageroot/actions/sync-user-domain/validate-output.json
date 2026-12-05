@@ -1,0 +1,30 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "sync-user-domain output",
+  "description": "Result of synchronizing an NS8 user domain into Proxmox VE /access/domains",
+  "type": "object",
+  "required": [
+    "status",
+    "realm",
+    "type"
+  ],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": [
+        "ok"
+      ]
+    },
+    "realm": {
+      "type": "string"
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "ad",
+        "ldap"
+      ]
+    }
+  },
+  "additionalProperties": false
+}

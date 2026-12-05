@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Configure NS8 Traefik HTTPS reverse-proxy route for Proxmox VE WebUI & noVNC WebSockets."""
+
+from __future__ import annotations
+
+import os
+
+import agent
+import agent.tasks
+
+
+def _env_bool(key: str, default: bool = False) -> bool:
+    val = os.environ.get(key)
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+def main() -> None:
+    data = agent.read_input() or {}
+    module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
+    tcp_port = os.environ.get("TCP_PORT", "20001").strip() or "20001"
+
+    fqdn = str(
+        data.get("fqdn")
+        or os.environ.get("PVE_FQDN")
+        or os.environ.get("FQDN")
+        or os.environ.get("TRAEFIK_HOST")
+        or ""
+    ).strip()
+
+    if "lets_encrypt" in data:
+        lets_encrypt = bool(data["lets_encrypt"])
+    else:
+        lets_encrypt = _env_bool("LETS_ENCRYPT", _env_bool("TRAEFIK_LETS_ENCRYPT", False))
+
+    if "http2https" in data:
+        http2https = bool(data["http2https"])
+    else:
+        http2https = _env_bool("HTTP2HTTPS", _env_bool("TRAEFIK_HTTP2HTTPS", True))
+
+    if not fqdn:
+        return
+
+    if hasattr(agent, "resolve_agent_id"):
+        traefik_id = agent.resolve_agent_id("traefik@node") or "traefik@node"
+    else:
+        traefik_id = "traefik@node"
+
+    res = agent.tasks.run(
+        agent_id=traefik_id,
+        action="set-route",
+        data={
+            "instance": module_id,
+            "url": f"https://127.0.0.1:{tcp_port}",
+            "host": fqdn,
+            "lets_encrypt": lets_encrypt,
+            "http2https": http2https,
+            "skip_cert_verify": True,
+        },
+    )
+    if hasattr(agent, "assert_exp") and isinstance(res, dict) and "exit_code" in res:
+        agent.assert_exp(res["exit_code"] == 0, f"Traefik set-route failed: {res.get('error', '')}")
+
+
+if __name__ == "__main__":
+    main()

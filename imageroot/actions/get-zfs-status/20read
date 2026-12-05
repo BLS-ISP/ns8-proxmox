@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+#
+# Copyright (C) 2026 NethServer Community
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+"""Inspect host OS, UEFI Secure Boot state, OpenZFS status, pools, and unused disks."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+BIN_DIR = str(Path(__file__).resolve().parents[2] / "bin")
+if BIN_DIR not in sys.path:
+    sys.path.insert(0, BIN_DIR)
+
+import host_ops  # noqa: E402
+
+
+def main() -> None:
+    module_id = host_ops.get_module_id()
+    os_info = host_ops.detect_host_os()
+    secure_boot_enabled = host_ops.detect_secure_boot()
+    zfs_installed = host_ops.is_zfs_installed()
+    zfs_module_loaded = host_ops.is_zfs_module_loaded()
+    dev_zfs_present = os.path.exists(host_ops.DEV_ZFS_PATH)
+    zfs_device_args = os.environ.get("ZFS_DEVICE_ARGS", "").strip()
+    zfs_passthrough_enabled = "--device=/dev/zfs" in zfs_device_args
+
+    pools = host_ops.list_zfs_pools(module_id=module_id) if zfs_installed else []
+    available_disks = host_ops.list_available_disks()
+
+    output = {
+        "os_id": os_info["id"],
+        "secure_boot_enabled": secure_boot_enabled,
+        "zfs_installed": zfs_installed,
+        "zfs_module_loaded": zfs_module_loaded,
+        "dev_zfs_present": dev_zfs_present,
+        "zfs_passthrough_enabled": zfs_passthrough_enabled,
+        "pools": pools,
+        "available_disks": available_disks,
+    }
+    json.dump(output, fp=sys.stdout)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,67 @@
+[Unit]
+Description=Rootful Podman Proxmox VE 8 container (${MODULE_ID})
+Documentation=https://pve.proxmox.com/wiki/Main_Page
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=all
+Environment=PODMAN_SYSTEMD_UNIT=%n
+Environment=PROXMOX_VE_IMAGE=ghcr.io/bls-isp/proxmox-ve:latest
+Environment=MODULE_ID=proxmox1
+Environment=PVE_NODE_IP=10.254.239.1
+Environment=PVE_HOSTNAME=pve-node1
+Environment=TCP_PORT=20001
+Environment=VM_STORAGE_PATH=/var/lib/nethserver/proxmox1/vz
+Environment=KVM_DEVICE_ARGS=
+Environment=VHOST_NET_ARGS=
+Environment=ZFS_DEVICE_ARGS=
+Environment=EMERGENCY_PORT_ARGS=
+EnvironmentFile=-/etc/nethserver/agent.env
+EnvironmentFile=-/var/lib/nethserver/proxmox1/state/agent.env
+EnvironmentFile=-/var/lib/nethserver/proxmox1/state/environment
+EnvironmentFile=-/etc/nethserver/proxmox-ve-agent.env
+EnvironmentFile=-/etc/nethserver/proxmox-ve.env
+SyslogIdentifier=%N
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=300
+TimeoutStopSec=120
+ExecStartPre=/bin/rm -f %t/${MODULE_ID}-pve.pid %t/${MODULE_ID}-pve.ctr-id
+ExecStartPre=/bin/mkdir -p ${VM_STORAGE_PATH} /var/lib/nethserver/${MODULE_ID}/pve-cluster
+# Conditional hardware passthrough:
+# - KVM_DEVICE_ARGS passes --device=/dev/kvm when host KVM is available
+# - VHOST_NET_ARGS passes --device=/dev/vhost-net when host vhost-net is available
+# - ZFS_DEVICE_ARGS passes --device=/dev/zfs when Host-ZFS passthrough is enabled
+# - EMERGENCY_PORT_ARGS exposes host emergency port only when emergency_port_enabled=True
+ExecStart=/usr/bin/podman run \
+    --conmon-pidfile %t/${MODULE_ID}-pve.pid \
+    --cidfile %t/${MODULE_ID}-pve.ctr-id \
+    --cgroups=no-conmon \
+    --sdnotify=conmon \
+    --replace -d \
+    --name ${MODULE_ID}-pve \
+    --pull=missing \
+    --privileged \
+    --security-opt label=disable \
+    --systemd=always \
+    --hostname=${PVE_HOSTNAME} \
+    -e PVE_NODE_IP=${PVE_NODE_IP} \
+    -e PVE_HOSTNAME=${PVE_HOSTNAME} \
+    --device=/dev/fuse \
+    --device=/dev/net/tun \
+    $KVM_DEVICE_ARGS \
+    $VHOST_NET_ARGS \
+    $ZFS_DEVICE_ARGS \
+    -p 127.0.0.1:${TCP_PORT}:8006 \
+    $EMERGENCY_PORT_ARGS \
+    -v /var/lib/nethserver/${MODULE_ID}/pve-cluster:/var/lib/pve-cluster \
+    -v ${VM_STORAGE_PATH}:/var/lib/vz \
+    ${PROXMOX_VE_IMAGE}
+ExecStop=/usr/bin/podman stop --ignore --cidfile %t/${MODULE_ID}-pve.ctr-id -t 90
+ExecStopPost=/usr/bin/podman rm --ignore -f --cidfile %t/${MODULE_ID}-pve.ctr-id
+PIDFile=%t/${MODULE_ID}-pve.pid
+
+[Install]
+WantedBy=multi-user.target

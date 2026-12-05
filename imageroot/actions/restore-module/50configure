@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Restore Proxmox VE config.db dump, re-apply Traefik/firewall rules, and start proxmox-ve.service."""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import shutil
+import subprocess
+
+import agent
+import agent.tasks
+
+
+def _env_bool(*keys: str, default: bool = False) -> bool:
+    for key in keys:
+        val = os.environ.get(key)
+        if val is not None and val != "":
+            return val.strip().lower() in ("1", "true", "yes", "on")
+    return default
+
+
+def main() -> None:
+    module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
+    node_id = os.environ.get("NODE_ID", "1").strip() or "1"
+    tcp_port = os.environ.get("TCP_PORT", "20001").strip() or "20001"
+    vm_storage_path = os.environ.get("VM_STORAGE_PATH") or f"/var/lib/nethserver/{module_id}/vz"
+
+    pve_cluster_dir = pathlib.Path(f"/var/lib/nethserver/{module_id}/pve-cluster")
+    try:
+        os.makedirs(vm_storage_path, exist_ok=True)
+        pve_cluster_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+
+    # Restore Proxmox config.db and API token from Restic dump directory if present
+    dump_dir = pathlib.Path(os.environ.get("AGENT_STATE_DIR", ".")).resolve() / "pve-config-dump"
+    if dump_dir.is_dir():
+        dumped_db = dump_dir / "config.db"
+        if dumped_db.is_file():
+            try:
+                shutil.copy2(str(dumped_db), str(pve_cluster_dir / "config.db"))
+            except OSError:
+                pass
+
+        dumped_token = dump_dir / "ns8-api.token"
+        if dumped_token.is_file():
+            try:
+                dst_tok = pve_cluster_dir / "ns8-api.token"
+                shutil.copy2(str(dumped_token), str(dst_tok))
+                os.chmod(dst_tok, 0o600)
+            except OSError:
+                pass
+
+        shutil.rmtree(dump_dir, ignore_errors=True)
+
+    try:
+        os.makedirs("/etc/nethserver", exist_ok=True)
+        agent_env_src = os.path.abspath("agent.env")
+        if not os.path.exists(agent_env_src):
+            agent_env_src = f"/var/lib/nethserver/{module_id}/state/agent.env"
+        agent_env_link = "/etc/nethserver/proxmox-ve-agent.env"
+        if os.path.lexists(agent_env_link):
+            os.unlink(agent_env_link)
+        os.symlink(agent_env_src, agent_env_link)
+
+        env_link = "/etc/nethserver/proxmox-ve.env"
+        target_env = os.path.abspath("environment")
+        if os.path.lexists(env_link):
+            os.unlink(env_link)
+        os.symlink(target_env, env_link)
+    except (OSError, NotImplementedError):
+        pass
+
+    try:
+        install_dir = pathlib.Path(os.environ.get("AGENT_INSTALL_DIR") or f"/var/lib/nethserver/{module_id}")
+        unit_src = install_dir / "systemd" / "system" / "proxmox-ve.service"
+        if unit_src.is_file():
+            os.makedirs("/etc/systemd/system", exist_ok=True)
+            pathlib.Path("/etc/systemd/system/proxmox-ve.service").write_bytes(unit_src.read_bytes())
+    except OSError:
+        pass
+
+    fqdn = (
+        os.environ.get("PVE_FQDN")
+        or os.environ.get("FQDN")
+        or os.environ.get("TRAEFIK_HOST")
+        or ""
+    ).strip()
+
+    if fqdn:
+        traefik_id = (
+            agent.resolve_agent_id("traefik@node")
+            if hasattr(agent, "resolve_agent_id")
+            else "traefik@node"
+        ) or "traefik@node"
+        agent.tasks.run(
+            agent_id=traefik_id,
+            action="set-route",
+            data={
+                "instance": module_id,
+                "url": f"https://127.0.0.1:{tcp_port}",
+                "host": fqdn,
+                "lets_encrypt": _env_bool("LETS_ENCRYPT", "TRAEFIK_LETS_ENCRYPT", default=False),
+                "http2https": _env_bool("HTTP2HTTPS", "TRAEFIK_HTTP2HTTPS", default=True),
+                "skip_cert_verify": True,
+            },
+        )
+
+    node_agent_id = (
+        agent.resolve_agent_id("node")
+        if hasattr(agent, "resolve_agent_id")
+        else f"node/{node_id}"
+    ) or f"node/{node_id}"
+    service_name = f"{module_id}-pve-emergency"
+    if _env_bool("EMERGENCY_PORT_ENABLED", default=False):
+        agent.tasks.run(
+            agent_id=node_agent_id,
+            action="add-public-service",
+            data={"service": service_name, "ports": ["8006/tcp"]},
+        )
+    else:
+        agent.tasks.run(
+            agent_id=node_agent_id,
+            action="remove-public-service",
+            data={"service": service_name},
+        )
+
+    try:
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+        subprocess.run(["systemctl", "enable", "proxmox-ve.service"], check=False)
+        subprocess.run(["systemctl", "restart", "proxmox-ve.service"], check=False)
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    main()

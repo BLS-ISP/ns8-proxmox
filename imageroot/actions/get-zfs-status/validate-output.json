@@ -1,0 +1,81 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "get-zfs-status output",
+  "description": "Host OS, UEFI Secure Boot state, OpenZFS module/device status, pools, and candidate disks.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "os_id",
+    "secure_boot_enabled",
+    "zfs_installed",
+    "zfs_module_loaded",
+    "dev_zfs_present",
+    "zfs_passthrough_enabled",
+    "pools",
+    "available_disks"
+  ],
+  "properties": {
+    "os_id": {
+      "type": "string"
+    },
+    "secure_boot_enabled": {
+      "type": "boolean"
+    },
+    "zfs_installed": {
+      "type": "boolean"
+    },
+    "zfs_module_loaded": {
+      "type": "boolean"
+    },
+    "dev_zfs_present": {
+      "type": "boolean"
+    },
+    "zfs_passthrough_enabled": {
+      "type": "boolean"
+    },
+    "pools": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "size", "free", "health", "pve_registered"],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "size": {
+            "type": "string"
+          },
+          "free": {
+            "type": "string"
+          },
+          "health": {
+            "type": "string"
+          },
+          "pve_registered": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "available_disks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["device", "size", "model"],
+        "properties": {
+          "device": {
+            "type": "string"
+          },
+          "size": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

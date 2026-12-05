@@ -1,0 +1,40 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "configure-multinode input",
+  "description": "Configure 2-stage Proxmox multi-node topology over NS8 WireGuard (Corosync LAN vs WAN Federation).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["mode"],
+  "properties": {
+    "mode": {
+      "type": "string",
+      "enum": ["standalone", "corosync-lan", "wan-federation"],
+      "description": "Target multi-node operating mode."
+    },
+    "cluster_name": {
+      "type": "string",
+      "description": "Corosync cluster name when creating a LAN cluster."
+    },
+    "target_peer_pve_ip": {
+      "type": "string",
+      "description": "Target peer PVE overlay IP (e.g. 10.254.239.1) for cluster join or WAN federation."
+    },
+    "join_fingerprint": {
+      "type": "string",
+      "description": "TLS certificate SHA-256 fingerprint of the target peer node."
+    },
+    "join_token_or_password": {
+      "type": "string",
+      "description": "Peer authentication secret or API token for cluster join or remote-migrate."
+    },
+    "pdm_url": {
+      "type": "string",
+      "description": "Optional Proxmox Datacenter Manager URL for WAN federation oversight."
+    },
+    "allow_high_latency_override": {
+      "type": "boolean",
+      "default": false,
+      "description": "Explicitly bypass the 10 ms Corosync RTT guard (not recommended)."
+    }
+  }
+}

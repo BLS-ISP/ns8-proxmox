@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Proxmox VE CLI API helper for NethServer 8 (ns8-proxmox).
+
+Executes `podman exec ${MODULE_ID}-pve pvesh <get|create|set|delete> <path> ... --output-format json`
+with graceful handling when the Proxmox VE container is starting, stopped, or running in mock/test
+environments.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from typing import Any
+
+
+class PveApiError(RuntimeError):
+    """Raised when a Proxmox VE `pvesh` command returns a non-zero exit status."""
+
+    def __init__(self, message: str, returncode: int = 1, stderr: str = "") -> None:
+        super().__init__(message)
+        self.returncode = returncode
+        self.stderr = stderr
+
+
+def get_module_id(module_id: str | None = None) -> str:
+    """Return active NS8 MODULE_ID from explicit argument or environment."""
+    return (module_id or os.environ.get("MODULE_ID") or "proxmox1").strip()
+
+
+def get_container_name(module_id: str | None = None) -> str:
+    """Return deterministic Podman container name `${MODULE_ID}-pve`."""
+    return f"{get_module_id(module_id)}-pve"
+
+
+def _serialize_param_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "1" if val else "0"
+    return str(val)
+
+
+def build_pvesh_args(
+    verb: str,
+    api_path: str,
+    params: dict[str, Any] | None = None,
+    module_id: str | None = None,
+) -> list[str]:
+    """Construct `podman exec ${MODULE_ID}-pve pvesh ... --output-format json` command list."""
+    method = verb.strip().lower()
+    if method not in ("get", "create", "set", "delete"):
+        raise ValueError(f"Unsupported pvesh verb: {verb!r}")
+
+    norm_path = api_path.strip()
+    if not norm_path.startswith("/"):
+        norm_path = "/" + norm_path
+
+    cmd: list[str] = [
+        "podman",
+        "exec",
+        get_container_name(module_id),
+        "pvesh",
+        method,
+        norm_path,
+    ]
+
+    if params:
+        for key, value in params.items():
+            if value is None:
+                continue
+            flag = f"--{key.lstrip('-')}"
+            cmd.extend([flag, _serialize_param_value(value)])
+
+    cmd.extend(["--output-format", "json"])
+    return cmd
+
+
+def is_container_running(module_id: str | None = None) -> bool:
+    """Return True if the `${MODULE_ID}-pve` Podman container is currently running."""
+    ctr = get_container_name(module_id)
+    try:
+        cp = subprocess.run(
+            ["podman", "inspect", "-f", "{{.State.Running}}", ctr],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return False
+
+    if cp.returncode != 0:
+        return False
+
+    out = (cp.stdout or "").strip().lower()
+    if out == "true":
+        return True
+    if out == "false":
+        return False
+
+    # Fallback check via pvesh /version if `podman inspect` output format is simplified
+    try:
+        pvesh_get("/version", module_id=module_id)
+        return True
+    except PveApiError:
+        return False
+
+
+def request(
+    verb: str,
+    api_path: str,
+    params: dict[str, Any] | None = None,
+    *,
+    module_id: str | None = None,
+    default: Any = None,
+    raise_on_error: bool = True,
+) -> Any:
+    """Execute a `pvesh` API request inside `${MODULE_ID}-pve` and decode its JSON response."""
+    cmd = build_pvesh_args(verb, api_path, params=params, module_id=module_id)
+    try:
+        cp = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        if raise_on_error:
+            raise PveApiError(f"Failed to execute podman/pvesh: {exc}", returncode=127, stderr=str(exc)) from exc
+        return default
+
+    if cp.returncode != 0:
+        err_text = (cp.stderr or cp.stdout or "").strip()
+        if raise_on_error:
+            raise PveApiError(
+                f"pvesh {verb} {api_path} failed (rc={cp.returncode}): {err_text}",
+                returncode=cp.returncode,
+                stderr=err_text,
+            )
+        return default
+
+    raw_out = (cp.stdout or "").strip()
+    if not raw_out:
+        return {} if default is None else default
+
+    try:
+        return json.loads(raw_out)
+    except json.JSONDecodeError:
+        # Some Proxmox endpoints return plain string tokens/messages even with --output-format json
+        return raw_out
+
+
+def pvesh_get(
+    api_path: str,
+    params: dict[str, Any] | None = None,
+    *,
+    module_id: str | None = None,
+    default: Any = None,
+    raise_on_error: bool = True,
+) -> Any:
+    return request(
+        "get",
+        api_path,
+        params=params,
+        module_id=module_id,
+        default=default,
+        raise_on_error=raise_on_error,
+    )
+
+
+def pvesh_create(
+    api_path: str,
+    params: dict[str, Any] | None = None,
+    *,
+    module_id: str | None = None,
+    raise_on_error: bool = True,
+) -> Any:
+    return request(
+        "create",
+        api_path,
+        params=params,
+        module_id=module_id,
+        raise_on_error=raise_on_error,
+    )
+
+
+def pvesh_set(
+    api_path: str,
+    params: dict[str, Any] | None = None,
+    *,
+    module_id: str | None = None,
+    raise_on_error: bool = True,
+) -> Any:
+    return request(
+        "set",
+        api_path,
+        params=params,
+        module_id=module_id,
+        raise_on_error=raise_on_error,
+    )
+
+
+def pvesh_delete(
+    api_path: str,
+    params: dict[str, Any] | None = None,
+    *,
+    module_id: str | None = None,
+    raise_on_error: bool = True,
+) -> Any:
+    return request(
+        "delete",
+        api_path,
+        params=params,
+        module_id=module_id,
+        raise_on_error=raise_on_error,
+    )
+
+
+# Short aliases for convenience
+get = pvesh_get
+create = pvesh_create
+set_config = pvesh_set
+delete = pvesh_delete
+
+
+def get_backup_status(module_id: str | None = None) -> dict[str, Any]:
+    """Query Proxmox `/cluster/backup` and compute VM-Backup-Warnampel state."""
+    jobs_raw = pvesh_get(
+        "/cluster/backup",
+        module_id=module_id,
+        default=[],
+        raise_on_error=False,
+    )
+    if not isinstance(jobs_raw, list):
+        jobs_raw = []
+
+    enabled_jobs = [
+        job
+        for job in jobs_raw
+        if not isinstance(job, dict) or job.get("enabled", 1) not in (0, False, "0", "false")
+    ]
+    job_count = len(enabled_jobs)
+    has_backup_jobs = job_count > 0
+    return {
+        "has_backup_jobs": has_backup_jobs,
+        "job_count": job_count,
+        "warning_active": not has_backup_jobs,
+    }
+
+
+class PveApi:
+    """Object-oriented wrapper around Proxmox VE `pvesh` execution."""
+
+    def __init__(self, module_id: str | None = None) -> None:
+        self.module_id = get_module_id(module_id)
+
+    def is_running(self) -> bool:
+        return is_container_running(self.module_id)
+
+    def get(self, api_path: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        return pvesh_get(api_path, params=params, module_id=self.module_id, **kwargs)
+
+    def create(self, api_path: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        return pvesh_create(api_path, params=params, module_id=self.module_id, **kwargs)
+
+    def set(self, api_path: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        return pvesh_set(api_path, params=params, module_id=self.module_id, **kwargs)
+
+    def delete(self, api_path: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        return pvesh_delete(api_path, params=params, module_id=self.module_id, **kwargs)
+
+    def get_backup_status(self) -> dict[str, Any]:
+        return get_backup_status(self.module_id)
+
+
+def _cli_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Execute Proxmox VE pvesh JSON API call inside NS8 container")
+    parser.add_argument("verb", choices=["get", "create", "set", "delete"], help="pvesh operation")
+    parser.add_argument("path", help="Proxmox API path (e.g. /cluster/backup)")
+    parser.add_argument("--param", "-p", action="append", default=[], metavar="KEY=VALUE", help="API parameter")
+    args = parser.parse_args(argv)
+
+    params: dict[str, str] = {}
+    for item in args.param:
+        if "=" not in item:
+            parser.error(f"Invalid --param {item!r}, expected KEY=VALUE")
+        k, v = item.split("=", 1)
+        params[k] = v
+
+    try:
+        res = request(args.verb, args.path, params=params, raise_on_error=True)
+    except PveApiError as exc:
+        print(exc.stderr or str(exc), file=sys.stderr)
+        return exc.returncode or 1
+
+    json.dump(res, sys.stdout)
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Restore ns8-proxmox environment variables while recomputing node-local overlay identity."""
+
+from __future__ import annotations
+
+import os
+import pathlib
+
+import agent
+
+PORTABLE_ENV_KEYS = (
+    "FQDN",
+    "PVE_FQDN",
+    "TRAEFIK_HOST",
+    "LETS_ENCRYPT",
+    "TRAEFIK_LETS_ENCRYPT",
+    "HTTP2HTTPS",
+    "TRAEFIK_HTTP2HTTPS",
+    "EMERGENCY_PORT_ENABLED",
+    "EMERGENCY_PORT_ARGS",
+    "USER_DOMAIN",
+    "AD_SYNC_ENABLED",
+    "PVE_REALM",
+    "PVE_REALM_TYPE",
+    "ZFS_DEVICE_ARGS",
+    "PROXMOX_VE_IMAGE",
+)
+
+
+def _parse_node_id(raw: str | None) -> int:
+    try:
+        nid = int((raw or "1").strip())
+    except ValueError:
+        nid = 1
+    return max(1, min(254, nid))
+
+
+def _load_fallback_envfile() -> dict[str, str]:
+    for candidate in ("environment.restore", "environment.bak", "original_environment"):
+        p = pathlib.Path(candidate)
+        if p.is_file():
+            if hasattr(agent, "read_envfile"):
+                return dict(agent.read_envfile(p))
+            parsed: dict[str, str] = {}
+            for raw_line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw_line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    parsed[k.strip()] = v.strip().strip("\"'")
+            return parsed
+    return {}
+
+
+def main() -> None:
+    data = agent.read_input() or {}
+    prev_env: dict[str, str] = {}
+
+    file_env = _load_fallback_envfile()
+    prev_env.update(file_env)
+
+    for field_name in ("original_environment", "environment"):
+        block = data.get(field_name)
+        if isinstance(block, dict):
+            for k, v in block.items():
+                prev_env[str(k)] = str(v)
+
+    for key in PORTABLE_ENV_KEYS:
+        if key in prev_env:
+            agent.set_env(key, prev_env[key])
+
+    # Always recompute node-deterministic overlay IP, hostname, and storage path for target NODE_ID/MODULE_ID
+    module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
+    node_id = _parse_node_id(os.environ.get("NODE_ID", "1"))
+
+    agent.set_env("PVE_NODE_IP", f"10.254.239.{node_id}")
+    agent.set_env("PVE_HOSTNAME", f"pve-node{node_id}")
+    agent.set_env("VM_STORAGE_PATH", f"/var/lib/nethserver/{module_id}/vz")
+
+    emergency_enabled = str(prev_env.get("EMERGENCY_PORT_ENABLED", "False")).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    agent.set_env("EMERGENCY_PORT_ENABLED", "True" if emergency_enabled else "False")
+    agent.set_env("EMERGENCY_PORT_ARGS", "-p 8006:8006" if emergency_enabled else "")
+    agent.set_env("KVM_DEVICE_ARGS", "--device=/dev/kvm" if os.path.exists("/dev/kvm") else "")
+    agent.set_env("VHOST_NET_ARGS", "--device=/dev/vhost-net" if os.path.exists("/dev/vhost-net") else "")
+    agent.dump_env()
+
+
+if __name__ == "__main__":
+    main()
