@@ -44,7 +44,8 @@ def _derive_wg_ip(ip_addr: str) -> str:
 
 
 def main() -> None:
-    data = agent.read_input() or {}
+    raw_stdin = sys.stdin.read().strip()
+    data = json.loads(raw_stdin) if raw_stdin else {}
     mode = str(data.get("mode", "standalone") or "standalone").strip().lower()
     cluster_name = str(data.get("cluster_name", "") or "").strip()
     target_peer_pve_ip = str(data.get("target_peer_pve_ip", "") or "").strip()

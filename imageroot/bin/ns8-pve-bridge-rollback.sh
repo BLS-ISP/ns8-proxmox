@@ -22,18 +22,22 @@ log_msg() {
     echo "[ns8-pve-bridge-rollback][${MODULE_ID}] $*" >&2
 }
 
+read_env_var() {
+    local key="$1"
+    grep -E "^${key}=" "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d'=' -f2- || true
+}
+
 if [[ -f "${ENV_FILE}" ]]; then
-    # shellcheck disable=SC1090
-    source "${ENV_FILE}" || true
-    if [[ "${BRIDGE_ROLLBACK_PENDING:-True}" == "False" || "${BRIDGE_ROLLBACK_PENDING:-true}" == "false" ]]; then
+    PENDING_VAL="$(read_env_var "BRIDGE_ROLLBACK_PENDING")"
+    if [[ "${PENDING_VAL:-True}" == "False" || "${PENDING_VAL:-true}" == "false" ]]; then
         log_msg "Bridge already confirmed; skipping rollback."
         exit 0
     fi
     if [[ -z "${HOST_NIC}" ]]; then
-        HOST_NIC="${BRIDGED_NIC:-}"
+        HOST_NIC="$(read_env_var "BRIDGED_NIC")"
     fi
     if [[ -z "${ORIG_CON}" ]]; then
-        ORIG_CON="${ORIG_NM_CONNECTION:-}"
+        ORIG_CON="$(read_env_var "ORIG_NM_CONNECTION")"
     fi
 fi
 

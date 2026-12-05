@@ -1,17 +1,36 @@
 #!/usr/bin/env python3
-"""Pull updated Proxmox VE container image during NS8 update-module."""
+"""Pull updated Proxmox VE container image and refresh installed systemd unit during NS8 update-module."""
 
 from __future__ import annotations
 
 import os
+import pathlib
 import subprocess
 import sys
 
 
 def main() -> int:
+    module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
     image = os.environ.get("PROXMOX_VE_IMAGE", "ghcr.io/bls-isp/proxmox-ve:latest")
-    cp = subprocess.run(["podman", "pull", image], check=False)
-    return cp.returncode
+    cp = subprocess.run(["podman", "pull", image], stdout=sys.stderr, check=False)
+    if cp.returncode != 0:
+        return cp.returncode
+
+    try:
+        install_dir = pathlib.Path(os.environ.get("AGENT_INSTALL_DIR") or f"/var/lib/nethserver/{module_id}")
+        unit_src = install_dir / "systemd" / "system" / "proxmox-ve.service"
+        if unit_src.is_file():
+            os.makedirs("/etc/systemd/system", exist_ok=True)
+            pathlib.Path("/etc/systemd/system/proxmox-ve.service").write_bytes(unit_src.read_bytes())
+            alias_link = f"/etc/systemd/system/{module_id}-pve.service"
+            if os.path.lexists(alias_link):
+                os.unlink(alias_link)
+            os.symlink("/etc/systemd/system/proxmox-ve.service", alias_link)
+            subprocess.run(["systemctl", "daemon-reload"], stdout=sys.stderr, check=False)
+    except (OSError, NotImplementedError):
+        pass
+
+    return 0
 
 
 if __name__ == "__main__":

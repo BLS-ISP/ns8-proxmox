@@ -284,3 +284,24 @@ def test_restore_module_preserves_config_and_recomputes_node_identity(ns8_harnes
         f"Restored module on NODE_ID=2 must use deterministic 10.254.239.2, got {ns8_harness.disk_env.get('PVE_NODE_IP')}"
     )
     assert ns8_harness.disk_env.get("PVE_HOSTNAME") == "pve-node2"
+
+
+def test_clone_and_destroy_module_strict_ns8_core_compliance(ns8_harness) -> None:
+    """clone-module and destroy-module must execute cleanly against strict upstream ns8-core agent APIs."""
+    ns8_harness.seed_env(
+        MODULE_ID="proxmox3",
+        NODE_ID="3",
+        TCP_PORT="20088",
+    )
+    clone_res = ns8_harness.run_action("clone-module")
+    assert clone_res.exit_code == 0, f"clone-module failed: {clone_res.stderr}"
+    ns8_harness.assert_env_dumped()
+    assert ns8_harness.disk_env.get("PVE_NODE_IP") == "10.254.239.3"
+
+    ns8_harness.traefik_routes["proxmox3"] = {"instance": "proxmox3", "host": "pve3.example.org"}
+    ns8_harness.bound_user_domains = ["ad.example.org"]
+
+    destroy_res = ns8_harness.run_action("destroy-module")
+    assert destroy_res.exit_code == 0, f"destroy-module failed: {destroy_res.stderr}"
+    assert "proxmox3" not in ns8_harness.traefik_routes
+    assert ns8_harness.bound_user_domains == []

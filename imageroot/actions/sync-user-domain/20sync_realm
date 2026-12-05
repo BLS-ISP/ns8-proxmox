@@ -12,12 +12,21 @@ from typing import Any
 
 import agent
 import agent.ldapproxy
+import agent.tasks
 
 _BIN_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "bin")
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
 
 import pve_api  # noqa: E402
+
+
+def _read_stdin_json() -> dict[str, Any]:
+    raw = sys.stdin.read().strip()
+    if not raw:
+        return {}
+    parsed = json.loads(raw)
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _sanitize_realm_id(domain: str) -> str:
@@ -28,28 +37,23 @@ def _sanitize_realm_id(domain: str) -> str:
 
 
 def _discover_ns8_domain(domain_name: str) -> dict[str, Any]:
-    ldap_cls = getattr(agent.ldapproxy, "Ldapclient", None)
-    if ldap_cls is not None:
-        factory_fn = getattr(ldap_cls, "factory", None)
-        client = factory_fn() if callable(factory_fn) else ldap_cls()
-        if hasattr(client, "get_domain"):
-            info = client.get_domain(domain_name)
-            if isinstance(info, dict):
-                return info
+    lp = agent.ldapproxy.Ldapproxy()
+    info = lp.get_domain(domain_name)
+    if isinstance(info, dict) and info.get("schema"):
+        return info
 
     # Fallback via NS8 cluster list-user-domains task if needed
-    if hasattr(agent, "tasks"):
-        res = agent.tasks.run(agent_id="cluster", action="list-user-domains", data={})
-        domains = (res or {}).get("output", {}).get("domains", [])
-        for dom in domains:
-            if isinstance(dom, dict) and dom.get("name") == domain_name:
-                return dom
+    res = agent.tasks.run(agent_id="cluster", action="list-user-domains", data={})
+    domains = (res or {}).get("output", {}).get("domains", [])
+    for dom in domains:
+        if isinstance(dom, dict) and dom.get("name") == domain_name:
+            return dom
 
     raise KeyError(f"NS8 user domain {domain_name!r} was not found")
 
 
 def main() -> None:
-    data = agent.read_input() or {}
+    data = _read_stdin_json()
     module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
 
     domain = str(data.get("domain") or os.environ.get("USER_DOMAIN") or "").strip()
@@ -90,8 +94,7 @@ def main() -> None:
                 raise_on_error=False,
             )
 
-        if hasattr(agent, "unbind_user_domains"):
-            agent.unbind_user_domains()
+        agent.bind_user_domains([])
 
         agent.set_env("USER_DOMAIN", "")
         agent.set_env("AD_SYNC_ENABLED", "False")
@@ -129,6 +132,9 @@ def main() -> None:
         "secure": use_tls,
         "comment": f"Managed by NS8 ns8-proxmox ({domain})",
     }
+    if host in ("127.0.0.1", "localhost"):
+        params["server2"] = "host.containers.internal"
+
     if realm_type == "ad":
         params["domain"] = domain
         if base_dn:
@@ -152,8 +158,7 @@ def main() -> None:
         create_params = {"realm": realm, "type": realm_type, **params}
         pve_api.pvesh_create("/access/domains", params=create_params, module_id=module_id)
 
-    if hasattr(agent, "bind_user_domains"):
-        agent.bind_user_domains([domain])
+    agent.bind_user_domains([domain])
 
     agent.set_env("USER_DOMAIN", domain)
     agent.set_env("AD_SYNC_ENABLED", "True")

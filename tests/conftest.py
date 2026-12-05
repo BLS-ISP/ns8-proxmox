@@ -1,18 +1,19 @@
 """Zero-external-daemon pytest mock harness for NethServer 8 (ns8-proxmox).
 
-Provides:
-- Complete in-memory mock of NS8's Python ``agent`` package (``agent``,
-  ``agent.tasks``, ``agent.ldapproxy``) including strict chronological tracking
-  of ``agent.set_env`` vs ``agent.dump_env()`` before step exit and before any
-  ``systemctl`` service start/restart.
-- Deterministic subprocess mock router covering ``podman``, ``pvesh``,
-  ``nmcli``, ``ip``, ``mokutil``, ``modprobe``, ``lsmod``, ``zpool``, ``zfs``,
-  ``lsblk``, ``ping``, ``systemd-run``, ``systemctl``, ``wg``, ``dnf``,
-  ``apt-get``, ``firewall-cmd``, ``pvecm``, ``pvesm``, ``qm``, and ``sqlite3``.
-- Virtual Linux root filesystem redirection (``/etc/os-release``,
-  ``/dev/kvm``, ``/dev/zfs``, ``/proc/modules``, ``/sys/module/zfs``,
-  ``/sys/firmware/efi/efivars/SecureBoot-*``, ``/var/lib/nethserver/...``)
-  so Linux rootful module scripts run deterministically on Windows and Linux.
+Strictly mirrors real upstream `NethServer/ns8-core` (`core/imageroot/usr/local/agent/pypkg/agent`)
+and `NethServer/ns8-traefik` contracts:
+- `agent` exposes ONLY genuine `NethServer/ns8-core` attributes/functions (accessing
+  non-existent attributes such as `agent.read_input` or `agent.unbind_user_domains`
+  raises `AttributeError`, matching live NS8 nodes).
+- Action inputs are delivered strictly via `sys.stdin` JSON.
+- `agent.tasks.run` validates `set-route`, `delete-route`, `add-public-service`,
+  and `remove-public-service` payloads against real upstream NS8 JSON Schemas.
+- Deterministic subprocess mock router covering `podman`, `pvesh`, `pvecm`, `pvesm`,
+  `nmcli`, `ip`, `mokutil`, `modprobe`, `modinfo`, `lsmod`, `zpool`, `zfs`, `lsblk`,
+  `ping`, `systemd-run`, `systemctl`, `wg`, `dnf`, `apt-get`, and `firewall-cmd`.
+- Virtual Linux root filesystem redirection (`/etc/os-release`, `/dev/kvm`,
+  `/dev/zfs`, `/proc/modules`, `/sys/module/zfs`, `/sys/firmware/efi/efivars/SecureBoot-*`,
+  `/var/lib/nethserver/...`).
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Callable
 
+import jsonschema
 import pytest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -44,6 +46,186 @@ IMAGEROOOT_ACTIONS = IMAGEROOOT_DIR / "actions"
 _LINUX_VIRTUAL_RE = re.compile(
     r"^(?:[A-Za-z]:)?/(etc|dev|proc|sys|var/lib/nethserver|var/lib/pve-cluster|run|tmp/ns8)(?:/|$)"
 )
+
+# Exact upstream NethServer/ns8-core export allowlists
+REAL_NS8_AGENT_EXPORTS = frozenset(
+    {
+        # Constants
+        "SD_EMERG",
+        "SD_ALERT",
+        "SD_CRIT",
+        "SD_ERR",
+        "SD_WARNING",
+        "SD_NOTICE",
+        "SD_INFO",
+        "SD_DEBUG",
+        # Submodules
+        "tasks",
+        "ldapproxy",
+        "ldapclient",
+        "facts",
+        "safeio",
+        "volumes",
+        # Functions in core/imageroot/usr/local/agent/pypkg/agent/__init__.py
+        "redis_connect",
+        "read_envfile",
+        "write_envfile",
+        "set_env",
+        "mset_env",
+        "unset_env",
+        "munset_env",
+        "get_progress_callback",
+        "run_helper",
+        "prepare_restic_command",
+        "run_restic",
+        "get_existing_volume_args",
+        "get_state_volume_args",
+        "dump_env",
+        "set_status",
+        "set_progress",
+        "set_weight",
+        "slurp_file",
+        "resolve_agent_id",
+        "assert_exp",
+        "get_image_name_from_url",
+        "add_public_service",
+        "add_tun",
+        "remove_tun",
+        "add_custom_zone",
+        "remove_public_service",
+        "remove_custom_zone",
+        "add_rich_rules",
+        "remove_rich_rules",
+        "list_rich_rules",
+        "get_module_seq",
+        "list_service_providers",
+        "get_smarthost_settings",
+        "http_route_in_use",
+        "tcp_port_in_use",
+        "get_hostname",
+        "bind_user_domains",
+        "get_bound_domain_list",
+        "allocate_ports",
+        "deallocate_ports",
+        "certificate_event_matches",
+        "get_certificate_and_key",
+        "set_route",
+        "set_certificate",
+        "get_route",
+        "get_certificate",
+    }
+)
+
+REAL_NS8_AGENT_TASKS_EXPORTS = frozenset(
+    {
+        "run",
+        "run_nowait",
+        "runp",
+        "runp_nowait",
+        "runp_brief",
+        "TaskError",
+        "TaskValidationError",
+    }
+)
+
+REAL_NS8_AGENT_LDAPPROXY_EXPORTS = frozenset({"Ldapproxy"})
+REAL_NS8_AGENT_LDAPCLIENT_EXPORTS = frozenset({"Ldapclient", "LdapclientAd", "LdapclientRfc2307"})
+
+# Real upstream NethServer/ns8-traefik & NethServer/ns8-core task input schemas
+UPSTREAM_TASK_SCHEMAS: dict[str, dict[str, Any]] = {
+    "set-route": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "required": ["instance"],
+        "additionalProperties": False,
+        "properties": {
+            "instance": {"type": "string", "pattern": r"^[a-zA-Z0-9_\.-]+$"},
+            "url": {"type": "string", "format": "uri"},
+            "host": {"type": ["string", "null"], "pattern": r"\."},
+            "path": {"type": ["string", "null"], "pattern": r"^/.*$"},
+            "priority": {"type": "integer", "minimum": 0},
+            "lets_encrypt": {"type": "boolean"},
+            "lets_encrypt_check": {"type": "boolean"},
+            "lets_encrypt_cleanup": {"type": "boolean"},
+            "http2https": {"type": "boolean"},
+            "strip_prefix": {"type": "boolean"},
+            "slash_redirect": {"type": "boolean"},
+            "skip_cert_verify": {"type": "boolean"},
+            "user_created": {"type": "boolean"},
+            "ip_allowlist": {"type": "array", "items": {"type": "string"}},
+            "headers": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "request": {"type": "object"},
+                    "response": {"type": "object"},
+                },
+            },
+            "forward_auth": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "address": {"type": "string"},
+                    "skip_tls_verify": {"type": "boolean"},
+                    "auth_response_headers": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+    },
+    "delete-route": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "required": ["instance"],
+        "additionalProperties": False,
+        "properties": {
+            "instance": {"type": "string", "minLength": 1},
+            "lets_encrypt_cleanup": {"type": "boolean"},
+        },
+    },
+    "add-public-service": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "required": ["service", "ports"],
+        "additionalProperties": False,
+        "properties": {
+            "service": {"type": "string", "minLength": 1},
+            "replace_ports": {"type": "boolean"},
+            "ports": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        },
+    },
+    "remove-public-service": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "required": ["service"],
+        "additionalProperties": False,
+        "properties": {
+            "service": {"type": "string", "minLength": 1},
+        },
+    },
+    "bind-user-domains": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "required": ["domains"],
+        "additionalProperties": False,
+        "properties": {
+            "domains": {"type": "array", "items": {"type": "string"}},
+        },
+    },
+}
+
+
+class StrictNS8Module(types.ModuleType):
+    """Module subclass that raises an explicit AttributeError for non-upstream attributes."""
+
+    def __init__(self, name: str, allowed_exports: frozenset[str]) -> None:
+        super().__init__(name)
+        object.__setattr__(self, "_allowed_exports", allowed_exports)
+
+    def __getattr__(self, name: str) -> Any:
+        raise AttributeError(
+            f"module '{self.__name__}' has no attribute {name!r} "
+            f"(does NOT exist in upstream NethServer/ns8-core)"
+        )
 
 
 def parse_env_text(text: str) -> dict[str, str]:
@@ -67,11 +249,7 @@ def format_env_text(env_map: dict[str, str]) -> str:
     lines = []
     for key in sorted(env_map):
         val = str(env_map[key])
-        if any(ch in val for ch in (" ", "\t", '"', "'", "$", "#")):
-            escaped = val.replace("\\", "\\\\").replace('"', '\\"')
-            lines.append(f'{key}="{escaped}"')
-        else:
-            lines.append(f"{key}={val}")
+        lines.append(f"{key}={val}")
     return ("\n".join(lines) + "\n") if lines else ""
 
 
@@ -96,7 +274,10 @@ class MockRedis:
     """Lightweight in-memory Redis mock for NS8 cluster discovery queries."""
 
     def __init__(self) -> None:
-        self.kv: dict[str, str] = {}
+        self.kv: dict[str, str] = {
+            "node/1/default_instance/traefik": "traefik1",
+            "node/1/default_instance/ldapproxy": "ldapproxy1",
+        }
         self.hashes: dict[str, dict[str, str]] = {
             "node/1/vpn": {
                 "ip_address": "10.5.4.1",
@@ -104,6 +285,7 @@ class MockRedis:
                 "endpoint": "192.168.10.15:55820",
             },
             "cluster/network": {"wg_network": "10.5.4.0/24"},
+            "cluster/module_domains": {},
         }
         self.sets: dict[str, set[str]] = {}
 
@@ -143,6 +325,9 @@ class MockRedis:
     def exists(self, name: str) -> int:
         return int(name in self.kv or name in self.hashes or name in self.sets)
 
+    def close(self) -> None:
+        pass
+
     def execute_command(self, *args: Any) -> Any:
         return None
 
@@ -173,11 +358,10 @@ class NS8MockHarness:
         self.staged_env: dict[str, str] = {}
 
         # Agent mock state
-        self.current_input: Any = {}
         self.status_history: list[str] = []
         self.progress_history: list[int] = []
         self.routes_in_use: set[str] = set()
-        self.http_route_checks: list[tuple[str, Any]] = []
+        self.http_route_checks: list[tuple[str | None, str]] = []
         self.task_calls: list[dict[str, Any]] = []
         self.task_handlers: dict[tuple[str, str], Callable[[dict[str, Any]], dict[str, Any]]] = {}
         self.traefik_agent_id: str = "module/traefik1"
@@ -185,16 +369,16 @@ class NS8MockHarness:
         self.bound_user_domains: list[str] = []
         self.redis = MockRedis()
 
-        # LDAP / AD mock domains for agent.ldapproxy.Ldapclient
+        # LDAP / AD mock domains matching real agent.ldapproxy.Ldapproxy.get_domain() output
         self.ldap_domains: dict[str, dict[str, Any]] = {
             "ad.example.org": {
                 "name": "ad.example.org",
                 "domain": "ad.example.org",
                 "schema": "ad",
+                "location": "internal",
                 "host": "127.0.0.1",
-                "port": 20100,
+                "port": "20100",
                 "base_dn": "DC=ad,DC=example,DC=org",
-                "user_dn": "DC=ad,DC=example,DC=org",
                 "bind_dn": "CN=ldapservice,CN=Users,DC=ad,DC=example,DC=org",
                 "bind_password": "secret-bind-password",
                 "tls": False,
@@ -205,10 +389,10 @@ class NS8MockHarness:
                 "name": "ldap.example.org",
                 "domain": "ldap.example.org",
                 "schema": "rfc2307",
+                "location": "internal",
                 "host": "127.0.0.1",
-                "port": 20101,
+                "port": "20101",
                 "base_dn": "dc=ldap,dc=example,dc=org",
-                "user_dn": "ou=People,dc=ldap,dc=example,dc=org",
                 "bind_dn": "cn=ldapservice,dc=ldap,dc=example,dc=org",
                 "bind_password": "ldap-bind-password",
                 "tls": False,
@@ -319,6 +503,7 @@ class NS8MockHarness:
             "ip",
             "mokutil",
             "modprobe",
+            "modinfo",
             "lsmod",
             "lsblk",
             "ping",
@@ -332,7 +517,6 @@ class NS8MockHarness:
             "rpm",
         }
 
-        # Populate default virtual filesystem & environment
         self._init_virtual_fs()
         self._init_base_env()
         self._install_patches()
@@ -351,7 +535,6 @@ class NS8MockHarness:
         is_bytes = isinstance(raw, bytes)
         raw_str = raw.decode("utf-8", errors="surrogateescape") if is_bytes else str(raw)
 
-        # Never redirect paths already inside tmp_path, REPO_ROOT, or Python stdlib
         norm = raw_str.replace("\\", "/")
         repo_norm = str(REPO_ROOT).replace("\\", "/")
         tmp_norm = str(self.tmp_path).replace("\\", "/")
@@ -362,7 +545,6 @@ class NS8MockHarness:
         if not match:
             return path_obj
 
-        # Strip optional drive prefix like "F:/etc/os-release" -> "etc/os-release"
         rel = re.sub(r"^(?:[A-Za-z]:)?/+", "", norm)
         mapped = str(self.rootfs / rel)
         if is_bytes:
@@ -450,7 +632,6 @@ class NS8MockHarness:
         self.zfs_module_signed = zfs_signed
         efivar = self.rootfs / "sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
         efivar.parent.mkdir(parents=True, exist_ok=True)
-        # Standard Linux efivars format: 4-byte attributes header + 1-byte boolean value
         efivar.write_bytes(b"\x07\x00\x00\x00" + (b"\x01" if enabled else b"\x00"))
 
     def set_zfs_state(
@@ -484,7 +665,10 @@ class NS8MockHarness:
 
         if loaded:
             sys_mod_dir.mkdir(parents=True, exist_ok=True)
-            proc_mods.write_text("zfs 4505600 0 - Live 0x0000000000000000 (POE)\nkvm 1142784 0 - Live 0x0000000000000000\n", encoding="utf-8")
+            proc_mods.write_text(
+                "zfs 4505600 0 - Live 0x0000000000000000 (POE)\nkvm 1142784 0 - Live 0x0000000000000000\n",
+                encoding="utf-8",
+            )
         else:
             if sys_mod_dir.exists():
                 shutil.rmtree(sys_mod_dir)
@@ -493,7 +677,6 @@ class NS8MockHarness:
     def set_wg_peers(self, peers: list[dict[str, Any]]) -> None:
         """Configure NS8 WireGuard peer nodes in both `wg` CLI and NS8 Redis."""
         self.wg_peers = list(peers)
-        # Clear previous peer hashes (> node 1) in Redis
         for key in list(self.redis.hashes):
             if re.match(r"^node/\d+/vpn$", key) and key != "node/1/vpn":
                 del self.redis.hashes[key]
@@ -511,7 +694,7 @@ class NS8MockHarness:
                 self.ping_rtt_ms[pve_ip] = peer["rtt_ms"]
 
     # ------------------------------------------------------------------
-    # Base Environment & Monkeypatching
+    # Base Environment & Strict Upstream NS8 Agent Modules
     # ------------------------------------------------------------------
 
     def _init_base_env(self) -> None:
@@ -542,29 +725,70 @@ class NS8MockHarness:
             self.monkeypatch.setenv(k, sval)
         self.env_file.write_text(format_env_text(self.disk_env), encoding="utf-8")
 
-    def _build_agent_modules(self) -> tuple[types.ModuleType, types.ModuleType, types.ModuleType]:
+    def _build_agent_modules(
+        self,
+    ) -> tuple[StrictNS8Module, StrictNS8Module, StrictNS8Module, StrictNS8Module]:
         harness = self
-        agent_mod = types.ModuleType("agent")
-        tasks_mod = types.ModuleType("agent.tasks")
-        ldapproxy_mod = types.ModuleType("agent.ldapproxy")
+        agent_mod = StrictNS8Module("agent", REAL_NS8_AGENT_EXPORTS)
+        tasks_mod = StrictNS8Module("agent.tasks", REAL_NS8_AGENT_TASKS_EXPORTS)
+        ldapproxy_mod = StrictNS8Module("agent.ldapproxy", REAL_NS8_AGENT_LDAPPROXY_EXPORTS)
+        ldapclient_mod = StrictNS8Module("agent.ldapclient", REAL_NS8_AGENT_LDAPCLIENT_EXPORTS)
 
-        def set_env(key: str, value: Any) -> None:
-            sval = "" if value is None else str(value)
-            harness.staged_env[key] = sval
-            harness.dirty_keys.add(key)
-            harness.set_env_calls.append((key, value))
-            harness.events.append(("set_env", (key, value)))
+        # Constants matching upstream agent/__init__.py
+        agent_mod.SD_EMERG = "<0>"
+        agent_mod.SD_ALERT = "<1>"
+        agent_mod.SD_CRIT = "<2>"
+        agent_mod.SD_ERR = "<3>"
+        agent_mod.SD_WARNING = "<4>"
+        agent_mod.SD_NOTICE = "<5>"
+        agent_mod.SD_INFO = "<6>"
+        agent_mod.SD_DEBUG = "<7>"
 
-        def unset_env(key: str) -> None:
-            harness.staged_env.pop(key, None)
-            harness.dirty_keys.add(key)
-            harness.unset_env_calls.append(key)
-            harness.events.append(("unset_env", key))
+        def redis_connect(privileged: bool = False, use_replica: bool = False, **kwargs: Any) -> MockRedis:
+            return harness.redis
+
+        def read_envfile(file_path: str | os.PathLike[str]) -> dict[str, str]:
+            p = pathlib.Path(harness._translate_linux_path(file_path))
+            if not p.is_absolute():
+                p = harness.state_dir / p
+            if not p.exists():
+                raise FileNotFoundError(f"Environment file not found: {file_path}")
+            return parse_env_text(p.read_text(encoding="utf-8"))
+
+        def write_envfile(file_path: str | os.PathLike[str], envmap: dict[str, Any]) -> None:
+            p = pathlib.Path(harness._translate_linux_path(file_path))
+            if not p.is_absolute():
+                p = harness.state_dir / p
+            p.parent.mkdir(parents=True, exist_ok=True)
+            str_map = {str(k): str(v) for k, v in envmap.items()}
+            p.write_text(format_env_text(str_map), encoding="utf-8")
+
+        def set_env(var_name: str, var_value: Any) -> None:
+            sval = "" if var_value is None else str(var_value)
+            harness.staged_env[var_name] = sval
+            harness.dirty_keys.add(var_name)
+            harness.set_env_calls.append((var_name, var_value))
+            harness.events.append(("set_env", (var_name, var_value)))
+
+        def mset_env(env_dict: dict[str, Any]) -> None:
+            if not env_dict:
+                return
+            for k, v in env_dict.items():
+                set_env(k, v)
+
+        def unset_env(var_name: str) -> None:
+            harness.staged_env.pop(var_name, None)
+            harness.dirty_keys.add(var_name)
+            harness.unset_env_calls.append(var_name)
+            harness.events.append(("unset_env", var_name))
+
+        def munset_env(var_list: list[str]) -> None:
+            for k in var_list or []:
+                unset_env(k)
 
         def dump_env() -> None:
             harness.disk_env = dict(harness.staged_env)
             harness.env_file.write_text(format_env_text(harness.disk_env), encoding="utf-8")
-            # Sync os.environ to match flushed disk state
             for k in list(os.environ):
                 if k in harness.unset_env_calls and k not in harness.disk_env:
                     os.environ.pop(k, None)
@@ -574,89 +798,237 @@ class NS8MockHarness:
             harness.dump_env_calls += 1
             harness.events.append(("dump_env", dict(harness.disk_env)))
 
-        def read_envfile(file_path: str | pathlib.Path = "environment") -> dict[str, str]:
-            p = pathlib.Path(harness._translate_linux_path(file_path))
-            if not p.is_absolute():
-                p = harness.state_dir / p
-            if not p.exists():
-                return {}
-            return parse_env_text(p.read_text(encoding="utf-8"))
+        def get_progress_callback(range_low: int, range_high: int) -> Callable[[int], None]:
+            assert_exp(range_low < range_high)
+            delta = range_high - range_low
 
-        def write_envfile(file_path: str | pathlib.Path, data: dict[str, Any]) -> None:
-            p = pathlib.Path(harness._translate_linux_path(file_path))
-            if not p.is_absolute():
-                p = harness.state_dir / p
-            p.parent.mkdir(parents=True, exist_ok=True)
-            str_map = {str(k): str(v) for k, v in data.items()}
-            p.write_text(format_env_text(str_map), encoding="utf-8")
+            def cbk(progress: int) -> None:
+                if 0 <= progress <= 100:
+                    set_progress(range_low + int(delta * progress / 100))
 
-        def read_input() -> Any:
-            raw = sys.stdin.read()
-            if raw and raw.strip():
-                return json.loads(raw)
-            if harness.current_input is not None:
-                return json.loads(json.dumps(harness.current_input))
-            return {}
+            return cbk
 
-        def http_route_in_use(domain: str, instance: str | None = None, **kwargs: Any) -> bool:
-            harness.http_route_checks.append((domain, instance))
-            harness.events.append(("http_route_in_use", domain))
+        def run_helper(*args: Any, log_command: bool = True, **kwargs: Any) -> subprocess.CompletedProcess:
+            cp = harness._dispatch_command(list(args), check=False, text_mode=True)
+            return subprocess.CompletedProcess(args, cp.returncode)
+
+        def prepare_restic_command(rdb: Any, repository: Any, repo_path: Any, podman_args: Any, restic_args: Any) -> tuple[list[str], dict[str, str]]:
+            return (["podman", "run", *podman_args, "restic", *restic_args], {})
+
+        def run_restic(rdb: Any, repository: Any, repo_path: Any, podman_args: Any, restic_args: Any, progress_callback: Any = None, **kwargs: Any) -> subprocess.CompletedProcess:
+            return subprocess.CompletedProcess(["podman"], 0)
+
+        def get_existing_volume_args() -> list[str]:
+            return [f"--volume={os.environ['AGENT_STATE_DIR']}:/srv/state"]
+
+        def get_state_volume_args() -> list[str]:
+            return [f"--volume={os.environ['AGENT_STATE_DIR']}:/srv/state"]
+
+        def set_status(value: str) -> None:
+            harness.status_history.append(value)
+            harness.events.append(("set_status", value))
+
+        def set_progress(value: int) -> None:
+            harness.progress_history.append(int(value))
+
+        def set_weight(step_name: str, weight: int) -> None:
+            pass
+
+        def slurp_file(file_name: str) -> str:
+            p = pathlib.Path(harness._translate_linux_path(file_name))
+            return p.read_text(encoding="utf-8").strip()
+
+        def resolve_agent_id(agent_selector: str, node_id: str | int | None = None) -> str | None:
+            if node_id is None:
+                node_id = os.environ.get("NODE_ID")
+            if agent_selector == "node":
+                return f"node/{node_id}" if node_id else None
+            if agent_selector == "self":
+                return os.environ["AGENT_ID"]
+            if agent_selector.endswith("@node"):
+                svc = agent_selector[: -len("@node")]
+                if svc == "traefik":
+                    return harness.traefik_agent_id
+                inst = harness.redis.get(f"node/{node_id}/default_instance/{svc}") if node_id else None
+                return f"module/{inst}" if inst else f"module/{svc}1"
+            if agent_selector.endswith("@cluster"):
+                svc = agent_selector[: -len("@cluster")]
+                inst = harness.redis.get(f"cluster/default_instance/{svc}")
+                return f"module/{inst}" if inst else f"module/{svc}1"
+            if str(agent_selector).isnumeric():
+                return f"node/{agent_selector}"
+            if agent_selector == "cluster" or agent_selector.startswith(("module/", "node/")):
+                return agent_selector
+            return f"module/{agent_selector}"
+
+        def assert_exp(exp: Any, message: str = "Assertion failed") -> None:
+            if not exp:
+                if message:
+                    print(message, file=sys.stderr)
+                sys.exit(2)
+
+        def get_image_name_from_url(image_url: str) -> str:
+            _, image_nametag = image_url.rsplit("/", 1)
+            image_name, _ = image_nametag.replace("@", ":", 1).split(":", 1)
+            return image_name
+
+        def get_module_seq(module_id: str) -> int:
+            mtype = module_id.strip("0123456789")
+            try:
+                return int(module_id.removeprefix(mtype))
+            except (TypeError, ValueError):
+                return -1
+
+        def list_service_providers(
+            rdb: Any,
+            service: str,
+            transport: str = "*",
+            filters: dict[str, Any] = {},
+            sortby: str = "node_proximity",
+        ) -> list[dict[str, Any]]:
+            if "traefik" in service:
+                return [{"module_id": "traefik1", "node": str(os.environ.get("NODE_ID", "1"))}]
+            return []
+
+        def get_smarthost_settings(rdb: Any) -> dict[str, Any]:
+            return {
+                "port": 587,
+                "host": "",
+                "username": "",
+                "password": "",
+                "enabled": False,
+                "encrypt_smtp": "starttls",
+                "tls_verify": True,
+            }
+
+        def http_route_in_use(domain: str | None = None, path: str = "") -> bool:
+            harness.http_route_checks.append((domain, path))
+            harness.events.append(("http_route_in_use", (domain, path)))
             if not domain:
                 return False
-            existing = harness.traefik_routes.get(instance or os.environ.get("MODULE_ID", ""))
-            if existing and existing.get("host", "").lower() == domain.lower():
+            existing = harness.traefik_routes.get(os.environ.get("MODULE_ID", ""))
+            if existing and str(existing.get("host") or "").lower() == domain.lower():
                 return False
             return domain.lower() in {d.lower() for d in harness.routes_in_use}
 
-        def set_status(status: str) -> None:
-            harness.status_history.append(status)
-            harness.events.append(("set_status", status))
+        def tcp_port_in_use(port: int) -> bool:
+            return False
 
-        def set_progress(progress: int) -> None:
-            harness.progress_history.append(int(progress))
+        def get_hostname() -> str:
+            return "ns8.example.org"
 
-        def set_weight(action: str, weight: int) -> None:
-            pass
+        def bind_user_domains(domain_list: list[str], check: bool = False) -> bool:
+            res = tasks_run(
+                agent_id="cluster",
+                action="bind-user-domains",
+                data={"domains": list(domain_list)},
+                extra={"isNotificationHidden": True},
+            )
+            if check:
+                assert_exp(res["exit_code"] == 0)
+            return res["exit_code"] == 0
 
-        def assert_exp(exp: Any, msg: str = "Assertion failed") -> None:
-            if not exp:
-                print(msg, file=sys.stderr)
-                sys.exit(2)
+        def get_bound_domain_list(rdb: Any, module_id: str | None = None) -> list[str]:
+            return list(harness.bound_user_domains)
 
-        def resolve_agent_id(name: str, **kwargs: Any) -> str:
-            if "traefik" in name:
-                return harness.traefik_agent_id
-            if name.startswith(("module/", "node/", "cluster")):
-                return name
-            node_id = os.environ.get("NODE_ID", "1")
-            if name == "node":
-                return f"node/{node_id}"
-            return f"module/{name}"
+        def add_public_service(name: str, ports: list[str], replace_ports: bool = False) -> bool:
+            node_id = os.environ["NODE_ID"]
+            res = tasks_run(
+                agent_id=f"node/{node_id}",
+                action="add-public-service",
+                data={"service": name, "replace_ports": replace_ports, "ports": ports},
+            )
+            return res["exit_code"] == 0
 
-        def get_route_traefik_id(*args: Any, **kwargs: Any) -> str:
-            return harness.traefik_agent_id
+        def remove_public_service(name: str) -> bool:
+            node_id = os.environ["NODE_ID"]
+            res = tasks_run(
+                agent_id=f"node/{node_id}",
+                action="remove-public-service",
+                data={"service": name},
+            )
+            return res["exit_code"] == 0
 
-        def list_service_providers(rdb: Any = None, service: str = "", *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
-            if "traefik" in service:
-                return [{"agent_id": harness.traefik_agent_id, "node": int(os.environ.get("NODE_ID", "1"))}]
+        def add_tun(name: str, ip: str) -> bool:
+            return tasks_run(f"node/{os.environ['NODE_ID']}", "add-tun", data={"tun": name, "ip": ip})["exit_code"] == 0
+
+        def remove_tun(name: str) -> bool:
+            return tasks_run(f"node/{os.environ['NODE_ID']}", "remove-tun", data={"tun": name})["exit_code"] == 0
+
+        def add_custom_zone(name: str, interface: str, ports: list[str] = [], rules: list[str] = []) -> bool:
+            return (
+                tasks_run(
+                    f"node/{os.environ['NODE_ID']}",
+                    "add-custom-zone",
+                    data={"zone": name, "interface": interface, "ports": ports, "rules": rules},
+                )["exit_code"]
+                == 0
+            )
+
+        def remove_custom_zone(name: str) -> bool:
+            return tasks_run(f"node/{os.environ['NODE_ID']}", "remove-custom-zone", data={"zone": name})["exit_code"] == 0
+
+        def add_rich_rules(rich_rules: list[str]) -> bool:
+            return tasks_run(f"node/{os.environ['NODE_ID']}", "add-rich-rules", data={"rich_rules": rich_rules})["exit_code"] == 0
+
+        def remove_rich_rules(rich_rules: list[str]) -> bool:
+            return tasks_run(f"node/{os.environ['NODE_ID']}", "remove-rich-rules", data={"rich_rules": rich_rules})["exit_code"] == 0
+
+        def list_rich_rules(raise_on_error: bool = False) -> list[str]:
             return []
 
-        def redis_connect(privileged: bool = False, **kwargs: Any) -> MockRedis:
-            return harness.redis
+        def allocate_ports(ports_number: int, protocol: str, module_id: str = "", keep_existing: bool = False) -> Any:
+            return (20001, 20001 + ports_number - 1)
 
-        def bind_user_domains(domains: list[str]) -> None:
-            harness.bound_user_domains = list(domains)
+        def deallocate_ports(protocol: str, module_id: str = "") -> Any:
+            return (20001, 20001)
 
-        def unbind_user_domains() -> None:
-            harness.bound_user_domains = []
+        def certificate_event_matches(event: dict[str, Any], name: str) -> bool:
+            return name in event.get("names", [])
 
-        def _log(*args: Any) -> None:
-            print(*args, file=sys.stderr)
+        def get_certificate_and_key(name: str) -> tuple[str, str]:
+            return ("MOCK-CERT", "MOCK-KEY")
 
-        def tasks_run(agent_id: str, action: str, data: Any = None, **kwargs: Any) -> dict[str, Any]:
+        def set_route(data: dict[str, Any], error_passthrough: bool = True, agent_id: str | None = None) -> dict[str, Any]:
+            payload = dict(data)
+            if error_passthrough:
+                payload.setdefault("lets_encrypt_check", True)
+                payload.setdefault("lets_encrypt_cleanup", True)
+            tid = agent_id or resolve_agent_id("traefik@node") or harness.traefik_agent_id
+            res = tasks_run(agent_id=tid, action="set-route", data=payload, extra={"isNotificationHidden": True})
+            if error_passthrough and res["exit_code"] != 0:
+                if 1 < res["exit_code"] < 30:
+                    set_status("validation-failed")
+                print(res["error"], end="", file=sys.stderr)
+                json.dump(res["output"], fp=sys.stdout)
+                sys.exit(res["exit_code"])
+            return res
+
+        def set_certificate(data: dict[str, Any], error_passthrough: bool = True, agent_id: str | None = None) -> dict[str, Any]:
+            tid = agent_id or resolve_agent_id("traefik@node") or harness.traefik_agent_id
+            return tasks_run(agent_id=tid, action="set-certificate", data=data, extra={"isNotificationHidden": True})
+
+        def get_route(route_id: str, agent_id: str | None = None) -> dict[str, Any]:
+            tid = agent_id or resolve_agent_id("traefik@node") or harness.traefik_agent_id
+            res = tasks_run(agent_id=tid, action="get-route", data={"instance": route_id}, extra={"isNotificationHidden": True})
+            return (res["output"] or {}) if res["exit_code"] == 0 else {}
+
+        def get_certificate(fqdn: str, agent_id: str | None = None) -> dict[str, Any]:
+            tid = agent_id or resolve_agent_id("traefik@node") or harness.traefik_agent_id
+            res = tasks_run(agent_id=tid, action="get-certificate", data={"fqdn": fqdn}, extra={"isNotificationHidden": True})
+            return (res["output"] or {}) if res["exit_code"] == 0 else {}
+
+        # --- agent.tasks ---
+        def tasks_run(agent_id: str, action: str, data: Any = {}, **kwargs: Any) -> dict[str, Any]:
+            # Validate payload strictly against upstream NS8 JSON Schemas!
+            if action in UPSTREAM_TASK_SCHEMAS:
+                assert isinstance(data, dict), f"Upstream NS8 task {action!r} requires a JSON object payload, got {type(data)}"
+                jsonschema.validate(instance=data, schema=UPSTREAM_TASK_SCHEMAS[action])
+
             record = {"agent_id": agent_id, "action": action, "data": data, "kwargs": kwargs}
             harness.task_calls.append(record)
             harness.events.append(("tasks.run", record))
+
             if (agent_id, action) in harness.task_handlers:
                 return harness.task_handlers[(agent_id, action)](record)
             if action == "set-route" and isinstance(data, dict):
@@ -670,8 +1042,13 @@ class NS8MockHarness:
                 inst = data.get("instance", os.environ.get("MODULE_ID", "proxmox1"))
                 harness.traefik_routes.pop(inst, None)
                 return {"output": "", "error": "", "exit_code": 0}
-            if action in ("add-public-service", "remove-public-service", "add-custom-service", "remove-custom-service"):
+            if action in ("add-public-service", "remove-public-service"):
                 harness.firewall_calls.append([action, json.dumps(data or {})])
+                return {"output": "", "error": "", "exit_code": 0}
+            if action == "bind-user-domains" and isinstance(data, dict):
+                harness.bound_user_domains = list(data.get("domains", []))
+                mod_id = os.environ.get("MODULE_ID", "proxmox1")
+                harness.redis.hashes.setdefault("cluster/module_domains", {})[mod_id] = " ".join(harness.bound_user_domains)
                 return {"output": "", "error": "", "exit_code": 0}
             if action == "list-user-domains":
                 return {
@@ -681,57 +1058,137 @@ class NS8MockHarness:
                 }
             return {"output": {}, "error": "", "exit_code": 0}
 
-        def tasks_runp(tasks_list: list[dict[str, Any]], **kwargs: Any) -> list[dict[str, Any]]:
-            return [
-                tasks_run(t["agent_id"], t["action"], data=t.get("data"))
-                for t in tasks_list
-            ]
+        def tasks_run_nowait(agent_id: str, action: str, data: Any = {}, **kwargs: Any) -> str:
+            tasks_run(agent_id, action, data=data, **kwargs)
+            return "mock-task-id"
+
+        def tasks_runp(tasks: list[dict[str, Any]], **kwargs: Any) -> list[dict[str, Any]]:
+            return [tasks_run(t["agent_id"], t["action"], data=t.get("data", {})) for t in tasks]
+
+        def tasks_runp_nowait(tasks: list[dict[str, Any]], **kwargs: Any) -> list[str]:
+            return [tasks_run_nowait(t["agent_id"], t["action"], data=t.get("data", {})) for t in tasks]
+
+        def tasks_runp_brief(tasks: list[dict[str, Any]], **kwargs: Any) -> int:
+            results = tasks_runp(tasks, **kwargs)
+            return sum(1 for r in results if r.get("exit_code", 0) != 0)
+
+        # --- agent.ldapproxy (ONLY Ldapproxy exists upstream!) ---
+        class Ldapproxy:
+            def __init__(self, node_id: int | str | None = None) -> None:
+                if node_id is None:
+                    node_id = os.environ.get("NODE_ID", "1")
+                self.node_id = int(node_id)
+
+            def get_domains_list(self) -> list[str]:
+                return list(harness.ldap_domains.keys())
+
+            def get_domain(self, domain: str) -> dict[str, Any] | None:
+                dom = harness.ldap_domains.get(domain)
+                if dom is None:
+                    return None
+                schema = dom["schema"]
+                hidden_users = ["Guest", "krbtgt", "ldapservice"] if schema == "ad" else []
+                hidden_groups = (
+                    [
+                        "DnsUpdateProxy",
+                        "Domain Computers",
+                        "Domain Controllers",
+                        "Domain Guests",
+                        "Domain Users",
+                        "Group Policy Creator Owners",
+                        "Read-only Domain Controllers",
+                        "Protected Users",
+                    ]
+                    if schema == "ad"
+                    else (["locals"] if schema == "rfc2307" else [])
+                )
+                return {
+                    "host": dom.get("host", "127.0.0.1"),
+                    "port": str(dom.get("port", "20100")),
+                    "schema": schema,
+                    "location": dom.get("location", "internal"),
+                    "base_dn": dom["base_dn"],
+                    "bind_dn": dom["bind_dn"],
+                    "bind_password": dom["bind_password"],
+                    "hidden_users": hidden_users,
+                    "hidden_groups": hidden_groups,
+                }
+
+            def get_ldap_users_search_filter_clause(self, domain: str) -> str:
+                return ""
+
+            def get_ldap_groups_search_filter_clause(self, domain: str) -> str:
+                return ""
 
         class Ldapclient:
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                pass
-
-            @classmethod
-            def factory(cls, **kwargs: Any) -> "Ldapclient":
-                return cls(**kwargs)
-
-            def get_domain(self, domain_name: str) -> dict[str, Any]:
-                if domain_name not in harness.ldap_domains:
-                    raise KeyError(f"User domain {domain_name!r} not found")
-                return dict(harness.ldap_domains[domain_name])
-
-            def list_domains(self) -> list[str]:
-                return sorted(harness.ldap_domains.keys())
+            @staticmethod
+            def factory(**kwargs: Any) -> Any:
+                if "schema" not in kwargs:
+                    raise KeyError("schema")
+                return types.SimpleNamespace(**kwargs)
 
         tasks_mod.run = tasks_run
+        tasks_mod.run_nowait = tasks_run_nowait
         tasks_mod.runp = tasks_runp
-        ldapproxy_mod.Ldapclient = Ldapclient
+        tasks_mod.runp_nowait = tasks_runp_nowait
+        tasks_mod.runp_brief = tasks_runp_brief
+        tasks_mod.TaskError = RuntimeError
+        tasks_mod.TaskValidationError = ValueError
 
-        agent_mod.set_env = set_env
-        agent_mod.unset_env = unset_env
-        agent_mod.dump_env = dump_env
+        ldapproxy_mod.Ldapproxy = Ldapproxy
+        ldapclient_mod.Ldapclient = Ldapclient
+
+        agent_mod.redis_connect = redis_connect
         agent_mod.read_envfile = read_envfile
         agent_mod.write_envfile = write_envfile
-        agent_mod.read_input = read_input
-        agent_mod.http_route_in_use = http_route_in_use
+        agent_mod.set_env = set_env
+        agent_mod.mset_env = mset_env
+        agent_mod.unset_env = unset_env
+        agent_mod.munset_env = munset_env
+        agent_mod.get_progress_callback = get_progress_callback
+        agent_mod.run_helper = run_helper
+        agent_mod.prepare_restic_command = prepare_restic_command
+        agent_mod.run_restic = run_restic
+        agent_mod.get_existing_volume_args = get_existing_volume_args
+        agent_mod.get_state_volume_args = get_state_volume_args
+        agent_mod.dump_env = dump_env
         agent_mod.set_status = set_status
         agent_mod.set_progress = set_progress
         agent_mod.set_weight = set_weight
-        agent_mod.assert_exp = assert_exp
+        agent_mod.slurp_file = slurp_file
         agent_mod.resolve_agent_id = resolve_agent_id
-        agent_mod.get_route_traefik_id = get_route_traefik_id
+        agent_mod.assert_exp = assert_exp
+        agent_mod.get_image_name_from_url = get_image_name_from_url
+        agent_mod.add_public_service = add_public_service
+        agent_mod.add_tun = add_tun
+        agent_mod.remove_tun = remove_tun
+        agent_mod.add_custom_zone = add_custom_zone
+        agent_mod.remove_public_service = remove_public_service
+        agent_mod.remove_custom_zone = remove_custom_zone
+        agent_mod.add_rich_rules = add_rich_rules
+        agent_mod.remove_rich_rules = remove_rich_rules
+        agent_mod.list_rich_rules = list_rich_rules
+        agent_mod.get_module_seq = get_module_seq
         agent_mod.list_service_providers = list_service_providers
-        agent_mod.redis_connect = redis_connect
+        agent_mod.get_smarthost_settings = get_smarthost_settings
+        agent_mod.http_route_in_use = http_route_in_use
+        agent_mod.tcp_port_in_use = tcp_port_in_use
+        agent_mod.get_hostname = get_hostname
         agent_mod.bind_user_domains = bind_user_domains
-        agent_mod.unbind_user_domains = unbind_user_domains
-        agent_mod.log_err = _log
-        agent_mod.log_warning = _log
-        agent_mod.log_warn = _log
-        agent_mod.log_info = _log
-        agent_mod.log_debug = _log
+        agent_mod.get_bound_domain_list = get_bound_domain_list
+        agent_mod.allocate_ports = allocate_ports
+        agent_mod.deallocate_ports = deallocate_ports
+        agent_mod.certificate_event_matches = certificate_event_matches
+        agent_mod.get_certificate_and_key = get_certificate_and_key
+        agent_mod.set_route = set_route
+        agent_mod.set_certificate = set_certificate
+        agent_mod.get_route = get_route
+        agent_mod.get_certificate = get_certificate
         agent_mod.tasks = tasks_mod
         agent_mod.ldapproxy = ldapproxy_mod
-        return agent_mod, tasks_mod, ldapproxy_mod
+        agent_mod.ldapclient = ldapclient_mod
+
+        return agent_mod, tasks_mod, ldapproxy_mod, ldapclient_mod
 
     # ------------------------------------------------------------------
     # Subprocess Mock Router
@@ -751,7 +1208,6 @@ class NS8MockHarness:
         if not tokens:
             return self._mk_proc(tokens, 0, "", "", text_mode, check)
 
-        # Strip common command wrappers
         idx = 0
         while idx < len(tokens) and PurePosixPath(tokens[idx].replace("\\", "/")).name in ("sudo", "env", "nice"):
             idx += 1
@@ -760,7 +1216,6 @@ class NS8MockHarness:
         cmd = tokens[idx:] if idx < len(tokens) else tokens
         prog = PurePosixPath(cmd[0].replace("\\", "/")).name
 
-        # Unwrap `sh -c "..."` / `bash -c "..."`
         if prog in ("sh", "bash") and len(cmd) >= 3 and cmd[1] == "-c":
             return self._dispatch_command(cmd[2], check=check, text_mode=text_mode, **kwargs)
 
@@ -832,14 +1287,12 @@ class NS8MockHarness:
             return 0, "", ""
         sub = cmd[1]
         if sub == "exec":
-            # Locate inner command inside `podman exec [-i|-t|-e K=V ...] <container> <inner_cmd...>`
             i = 2
             while i < len(cmd) and cmd[i].startswith("-"):
                 if cmd[i] in ("-e", "--env", "-u", "--user", "-w", "--workdir") and i + 1 < len(cmd):
                     i += 2
                 else:
                     i += 1
-            # Next token is container name, followed by inner command
             if i + 1 < len(cmd):
                 inner = cmd[i + 1 :]
                 if not self.pve_container_running:
@@ -868,7 +1321,6 @@ class NS8MockHarness:
         return 0, "", ""
 
     def _handle_pvesh(self, cmd: list[str]) -> tuple[int, str, str]:
-        # Strip `pvesh` and parse `<verb> <api_path> [flags...]`
         rest = [t for t in cmd[1:] if t not in ("--noproxy", "--quiet")]
         verb = rest[0] if rest else "get"
         path = rest[1] if len(rest) > 1 else "/"
@@ -1018,7 +1470,9 @@ class NS8MockHarness:
         if "connection" in cmd and "delete" in cmd:
             target = cmd[-1]
             self.nm_connections = [c for c in self.nm_connections if c["name"] != target and c["device"] != target]
-            self.host_interfaces = [i for i in self.host_interfaces if i["ifname"] != target or target in ("eth0", "eth1", "lo", "wg0")]
+            self.host_interfaces = [
+                i for i in self.host_interfaces if i["ifname"] != target or target in ("eth0", "eth1", "lo", "wg0")
+            ]
             return 0, f"Connection '{target}' successfully deleted.\n", ""
         if "device" in joined and "status" in joined:
             return 0, "eth0:ethernet:connected:System eth0\neth1:ethernet:connected:System eth1\n", ""
@@ -1046,7 +1500,6 @@ class NS8MockHarness:
 
         if obj in ("addr", "address", "a", "link", "l"):
             if sub in ("add", "set", "del", "delete"):
-                # Track bridge creation via `ip link add name br-pve0 type bridge`
                 if obj in ("link", "l") and sub == "add" and "bridge" in cmd:
                     bname = "br-pve0"
                     for i, tok in enumerate(cmd):
@@ -1067,15 +1520,12 @@ class NS8MockHarness:
                         self._sync_sys_class_net()
                 return 0, "", ""
 
-            # Filter specific device if requested (e.g. `ip -j addr show wg0` or `ip addr show dev wg0`)
             target_dev = None
             if len(non_flags) >= 3:
                 target_dev = non_flags[3] if non_flags[2] == "dev" and len(non_flags) >= 4 else non_flags[2]
-            ifaces = [
-                i for i in self.host_interfaces if target_dev is None or i["ifname"] == target_dev
-            ]
+            ifaces = [i for i in self.host_interfaces if target_dev is None or i["ifname"] == target_dev]
             if target_dev and not ifaces:
-                return 1, "", f"Device \"{target_dev}\" does not exist.\n"
+                return 1, "", f'Device "{target_dev}" does not exist.\n'
             if is_json:
                 return 0, json.dumps(ifaces), ""
             lines = []
@@ -1148,7 +1598,6 @@ class NS8MockHarness:
                 rows.append("\t".join(vals))
             return 0, "\n".join(rows) + "\n", ""
         if sub in ("create", "import"):
-            # Skip option flags and their argument values (e.g. `-o ashift=12`, `-m none`, `-d /dev`)
             positional: list[str] = []
             idx = 2
             opts_with_arg = {"-o", "-O", "-m", "-R", "-t", "-c", "-d", "-T"}
@@ -1199,7 +1648,11 @@ class NS8MockHarness:
             target = tok
         rtt = self.ping_rtt_ms.get(target, 1.5)
         if rtt is None:
-            return 1, f"PING {target} ({target}) 56(84) bytes of data.\n--- {target} ping statistics ---\n3 packets transmitted, 0 received, 100% packet loss\n", ""
+            return (
+                1,
+                f"PING {target} ({target}) 56(84) bytes of data.\n--- {target} ping statistics ---\n3 packets transmitted, 0 received, 100% packet loss\n",
+                "",
+            )
         out = (
             f"PING {target} ({target}) 56(84) bytes of data.\n"
             f"64 bytes from {target}: icmp_seq=1 ttl=64 time={rtt:.2f} ms\n"
@@ -1232,7 +1685,6 @@ class NS8MockHarness:
         verb = non_flags[0] if non_flags else ""
         units = non_flags[1:] if len(non_flags) > 1 else []
 
-        # Audit rule: any service start/restart/enable --now must happen AFTER agent.dump_env()
         if verb in ("start", "restart", "reload-or-restart") or (verb == "enable" and "--now" in cmd):
             if self.dirty_keys:
                 self.unflushed_before_service_start.append((list(cmd), set(self.dirty_keys)))
@@ -1312,17 +1764,16 @@ class NS8MockHarness:
     # ------------------------------------------------------------------
 
     def _install_patches(self) -> None:
-        agent_mod, tasks_mod, ldapproxy_mod = self._build_agent_modules()
+        agent_mod, tasks_mod, ldapproxy_mod, ldapclient_mod = self._build_agent_modules()
         self.monkeypatch.setitem(sys.modules, "agent", agent_mod)
         self.monkeypatch.setitem(sys.modules, "agent.tasks", tasks_mod)
         self.monkeypatch.setitem(sys.modules, "agent.ldapproxy", ldapproxy_mod)
+        self.monkeypatch.setitem(sys.modules, "agent.ldapclient", ldapclient_mod)
 
-        # Ensure imageroot/bin is importable for pve_api and host_ops
         bin_str = str(IMAGEROOOT_BIN)
         if bin_str not in sys.path:
             self.monkeypatch.syspath_prepend(bin_str)
 
-        # Subprocess patches
         harness = self
 
         def fake_run(args: Any, *popenargs: Any, **kwargs: Any) -> subprocess.CompletedProcess:
@@ -1388,7 +1839,6 @@ class NS8MockHarness:
 
         self.monkeypatch.setattr(shutil, "which", fake_which)
 
-        # Virtual Linux FS redirection patches
         orig_open = builtins.open
         orig_io_open = io.open
         orig_exists = os.path.exists
@@ -1417,7 +1867,6 @@ class NS8MockHarness:
         self.monkeypatch.setattr(os, "access", lambda path, mode, *a, **kw: orig_access(harness._translate_linux_path(path), mode, *a, **kw))
         self.monkeypatch.setattr(glob_mod, "glob", lambda pathname, *a, **kw: orig_glob(harness._translate_linux_path(pathname), *a, **kw))
 
-        # pathlib.Path redirects for Linux absolute paths
         orig_p_exists = pathlib.Path.exists
         orig_p_is_file = pathlib.Path.is_file
         orig_p_is_dir = pathlib.Path.is_dir
@@ -1455,7 +1904,7 @@ class NS8MockHarness:
         self.monkeypatch.setattr(pathlib.Path, "iterdir", lambda self: orig_p_iterdir(_tp(self)))
 
     # ------------------------------------------------------------------
-    # Action & Step Runner
+    # Action & Step Runner (Strict sys.stdin Input Passing)
     # ------------------------------------------------------------------
 
     def assert_env_dumped(self) -> None:
@@ -1473,13 +1922,11 @@ class NS8MockHarness:
         )
 
     def _reload_helper_modules(self) -> None:
-        """Reload imageroot/bin helper modules so per-test state/env changes are picked up cleanly."""
         for mod_name in ("pve_api", "host_ops"):
             if mod_name in sys.modules:
                 importlib.reload(sys.modules[mod_name])
 
     def _run_shell_step(self, script_path: pathlib.Path) -> tuple[int, str, str]:
-        """Minimal zero-daemon shell interpreter for simple NS8 bash step scripts (e.g. 80start_services)."""
         text = script_path.read_text(encoding="utf-8")
         out_chunks: list[str] = []
         err_chunks: list[str] = []
@@ -1488,14 +1935,12 @@ class NS8MockHarness:
             if not line or line.startswith("#") or line.startswith("set "):
                 continue
             if line.startswith(("if ", "then", "else", "fi", "for ", "do", "done", "case ", "esac")):
-                # Extract simple embedded systemctl/podman/firewall-cmd invocations if single-line
                 m = re.search(r"\b(systemctl|podman|firewall-cmd)\b.*", line)
                 if not m:
                     continue
                 line = m.group(0).rstrip("; ")
             if line.startswith("exec "):
                 line = line[5:].strip()
-            # Expand ${VAR:-default} and ${VAR} / $VAR from os.environ
             line = re.sub(
                 r"\$\{([A-Za-z_][A-Za-z0-9_]*):-([^}]*)\}",
                 lambda m: os.environ.get(m.group(1), m.group(2)),
@@ -1522,7 +1967,11 @@ class NS8MockHarness:
             if not tokens:
                 continue
             if tokens[0] == "exit":
-                return (int(tokens[1]) if len(tokens) > 1 and tokens[1].isdigit() else 0), "".join(out_chunks), "".join(err_chunks)
+                return (
+                    int(tokens[1]) if len(tokens) > 1 and tokens[1].isdigit() else 0,
+                    "".join(out_chunks),
+                    "".join(err_chunks),
+                )
             if tokens[0] == "echo":
                 out_chunks.append(" ".join(tokens[1:]) + "\n")
                 continue
@@ -1537,9 +1986,8 @@ class NS8MockHarness:
         return 0, "".join(out_chunks), "".join(err_chunks)
 
     def run_step(self, script_path: pathlib.Path, input_data: Any = None) -> ActionRunResult:
-        """Execute a single NS8 action step script in-process under active mocks."""
+        """Execute a single NS8 action step script in-process, delivering input strictly on sys.stdin."""
         assert script_path.exists(), f"Action step script does not exist: {script_path}"
-        # Reload disk environment before step starts (mirrors real NS8 step runner!)
         if self.env_file.exists():
             on_disk = parse_env_text(self.env_file.read_text(encoding="utf-8"))
             self.disk_env = dict(on_disk)
@@ -1548,8 +1996,7 @@ class NS8MockHarness:
                 os.environ[k] = v
 
         self._reload_helper_modules()
-        self.current_input = {} if input_data is None else input_data
-        stdin_payload = json.dumps(self.current_input) if input_data is not None else "{}"
+        stdin_payload = json.dumps(input_data) if input_data is not None else ""
 
         source = script_path.read_text(encoding="utf-8")
         first_line = source.splitlines()[0] if source.splitlines() else ""
@@ -1638,5 +2085,5 @@ class NS8MockHarness:
 
 @pytest.fixture
 def ns8_harness(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> NS8MockHarness:
-    """Provide an isolated NS8 mock harness per test."""
+    """Provide an isolated, upstream-strict NS8 mock harness per test."""
     return NS8MockHarness(tmp_path=tmp_path, monkeypatch=monkeypatch)

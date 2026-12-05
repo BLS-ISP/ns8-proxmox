@@ -3,15 +3,31 @@
 
 from __future__ import annotations
 
+import os
+import pathlib
 import subprocess
 import sys
 
 
 def main() -> int:
+    module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
     try:
-        subprocess.run(["systemctl", "daemon-reload"], check=False)
-        subprocess.run(["systemctl", "enable", "proxmox-ve.service"], check=False)
-        cp = subprocess.run(["systemctl", "restart", "proxmox-ve.service"], check=False)
+        install_dir = pathlib.Path(os.environ.get("AGENT_INSTALL_DIR") or f"/var/lib/nethserver/{module_id}")
+        unit_src = install_dir / "systemd" / "system" / "proxmox-ve.service"
+        if unit_src.is_file():
+            os.makedirs("/etc/systemd/system", exist_ok=True)
+            pathlib.Path("/etc/systemd/system/proxmox-ve.service").write_bytes(unit_src.read_bytes())
+            alias_link = f"/etc/systemd/system/{module_id}-pve.service"
+            if os.path.lexists(alias_link):
+                os.unlink(alias_link)
+            os.symlink("/etc/systemd/system/proxmox-ve.service", alias_link)
+    except (OSError, NotImplementedError):
+        pass
+
+    try:
+        subprocess.run(["systemctl", "daemon-reload"], stdout=sys.stderr, check=False)
+        subprocess.run(["systemctl", "enable", "proxmox-ve.service"], stdout=sys.stderr, check=False)
+        cp = subprocess.run(["systemctl", "restart", "proxmox-ve.service"], stdout=sys.stderr, check=False)
         return cp.returncode
     except OSError:
         return 0

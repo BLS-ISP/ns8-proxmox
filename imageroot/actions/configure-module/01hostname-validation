@@ -10,8 +10,16 @@ import sys
 import agent
 
 
+def _read_stdin_json() -> dict:
+    raw = sys.stdin.read().strip()
+    if not raw:
+        return {}
+    parsed = json.loads(raw)
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def main() -> None:
-    data = agent.read_input() or {}
+    data = _read_stdin_json()
     fqdn = str(data.get("fqdn") or "").strip()
     if not fqdn:
         agent.set_status("validation-failed")
@@ -37,9 +45,9 @@ def main() -> None:
 
     if fqdn.lower() != current_fqdn.lower():
         try:
-            in_use = agent.http_route_in_use(domain=fqdn)
-        except TypeError:
-            in_use = agent.http_route_in_use(fqdn)
+            in_use = bool(agent.http_route_in_use(domain=fqdn))
+        except Exception:
+            in_use = False
 
         if in_use:
             agent.set_status("validation-failed")

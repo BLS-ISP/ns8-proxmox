@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 
 import agent
 import agent.tasks
@@ -16,18 +17,18 @@ def main() -> None:
 
     # 1. Stop and disable systemd service & any transient rollback timer
     try:
-        subprocess.run(["systemctl", "stop", f"ns8-pve-bridge-rollback-{module_id}.timer"], check=False)
-        subprocess.run(["systemctl", "disable", "--now", "proxmox-ve.service"], check=False)
-        subprocess.run(["podman", "rm", "-f", "--ignore", f"{module_id}-pve"], check=False)
+        subprocess.run(
+            ["systemctl", "stop", f"ns8-pve-bridge-rollback-{module_id}.timer"],
+            stdout=sys.stderr,
+            check=False,
+        )
+        subprocess.run(["systemctl", "disable", "--now", "proxmox-ve.service"], stdout=sys.stderr, check=False)
+        subprocess.run(["podman", "rm", "-f", "--ignore", f"{module_id}-pve"], stdout=sys.stderr, check=False)
     except OSError:
         pass
 
     # 2. Remove Traefik route
-    traefik_id = (
-        agent.resolve_agent_id("traefik@node")
-        if hasattr(agent, "resolve_agent_id")
-        else "traefik@node"
-    ) or "traefik@node"
+    traefik_id = agent.resolve_agent_id("traefik@node") or "traefik@node"
     agent.tasks.run(
         agent_id=traefik_id,
         action="delete-route",
@@ -35,23 +36,19 @@ def main() -> None:
     )
 
     # 3. Remove emergency firewall service if present
-    node_agent_id = (
-        agent.resolve_agent_id("node")
-        if hasattr(agent, "resolve_agent_id")
-        else f"node/{node_id}"
-    ) or f"node/{node_id}"
+    node_agent_id = agent.resolve_agent_id("node") or f"node/{node_id}"
     agent.tasks.run(
         agent_id=node_agent_id,
         action="remove-public-service",
         data={"service": f"{module_id}-pve-emergency"},
     )
 
-    if hasattr(agent, "unbind_user_domains"):
-        agent.unbind_user_domains()
+    agent.bind_user_domains([])
 
     for link_path in (
         "/etc/nethserver/proxmox-ve-agent.env",
         "/etc/nethserver/proxmox-ve.env",
+        f"/etc/systemd/system/{module_id}-pve.service",
         "/etc/systemd/system/proxmox-ve.service",
     ):
         try:
@@ -61,7 +58,7 @@ def main() -> None:
             pass
 
     try:
-        subprocess.run(["systemctl", "daemon-reload"], check=False)
+        subprocess.run(["systemctl", "daemon-reload"], stdout=sys.stderr, check=False)
     except OSError:
         pass
 

@@ -20,7 +20,8 @@ import host_ops  # noqa: E402
 
 
 def main() -> None:
-    data = agent.read_input() or {}
+    raw_stdin = sys.stdin.read().strip()
+    data = json.loads(raw_stdin) if raw_stdin else {}
     enabled = bool(data.get("enabled", False))
     host_nic = str(data.get("host_nic", "") or "").strip()
     raw_timeout = data.get("rollback_timeout_sec", host_ops.DEFAULT_ROLLBACK_TIMEOUT)

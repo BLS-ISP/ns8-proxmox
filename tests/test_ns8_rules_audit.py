@@ -25,6 +25,13 @@ from typing import Any
 
 import pytest
 
+from conftest import (
+    REAL_NS8_AGENT_EXPORTS,
+    REAL_NS8_AGENT_LDAPCLIENT_EXPORTS,
+    REAL_NS8_AGENT_LDAPPROXY_EXPORTS,
+    REAL_NS8_AGENT_TASKS_EXPORTS,
+)
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 IMAGEROOOT = REPO_ROOT / "imageroot"
 PVE_CONTAINER = REPO_ROOT / "pve-container"
@@ -146,6 +153,138 @@ def test_every_python_set_env_calls_dump_env() -> None:
     assert not offenders, (
         f"Python scripts calling set_env/unset_env WITHOUT calling agent.dump_env(): {offenders}"
     )
+
+
+def test_all_imageroot_agent_calls_exist_in_upstream_ns8_core() -> None:
+    """AST audit verifying every agent.* reference in imageroot/** exists in upstream NethServer/ns8-core."""
+    py_files = _iter_python_files_under_imageroot()
+    assert py_files, "Expected Python action/helper scripts under imageroot/"
+
+    submodule_exports = {
+        "tasks": REAL_NS8_AGENT_TASKS_EXPORTS,
+        "ldapproxy": REAL_NS8_AGENT_LDAPPROXY_EXPORTS,
+        "ldapclient": REAL_NS8_AGENT_LDAPCLIENT_EXPORTS,
+    }
+    violations: list[str] = []
+
+    for py_file in py_files:
+        rel = str(py_file.relative_to(REPO_ROOT))
+        src = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(py_file))
+
+        # Track aliases (e.g. `import agent as ag`, `from agent import foo`, `from agent.ldapproxy import ...`)
+        agent_aliases: set[str] = set()
+        submod_aliases: dict[str, str] = {}
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "agent":
+                        agent_aliases.add(alias.asname or "agent")
+                    elif alias.name.startswith("agent."):
+                        sub = alias.name.split(".", 1)[1]
+                        if sub not in REAL_NS8_AGENT_EXPORTS:
+                            violations.append(f"{rel}:{node.lineno}: unknown upstream submodule {alias.name!r}")
+                        elif alias.asname and sub in submodule_exports:
+                            submod_aliases[alias.asname] = sub
+            elif isinstance(node, ast.ImportFrom):
+                if node.module == "agent":
+                    for alias in node.names:
+                        if alias.name not in REAL_NS8_AGENT_EXPORTS:
+                            violations.append(
+                                f"{rel}:{node.lineno}: 'from agent import {alias.name}' does NOT exist in ns8-core"
+                            )
+                        elif alias.name in submodule_exports:
+                            submod_aliases[alias.asname or alias.name] = alias.name
+                elif node.module and node.module.startswith("agent."):
+                    sub = node.module.split(".", 1)[1]
+                    allowed = submodule_exports.get(sub)
+                    if allowed is None:
+                        violations.append(f"{rel}:{node.lineno}: unknown upstream submodule {node.module!r}")
+                    else:
+                        for alias in node.names:
+                            if alias.name != "*" and alias.name not in allowed:
+                                violations.append(
+                                    f"{rel}:{node.lineno}: 'from {node.module} import {alias.name}' "
+                                    f"does NOT exist in ns8-core (allowed: {sorted(allowed)})"
+                                )
+
+        for node in ast.walk(tree):
+            # Direct attribute chains like `agent.foo` or `agent.tasks.run` or `agent.ldapproxy.Ldapproxy`
+            if isinstance(node, ast.Attribute):
+                chain: list[str] = []
+                cur: ast.AST = node
+                while isinstance(cur, ast.Attribute):
+                    chain.append(cur.attr)
+                    cur = cur.value
+                chain.reverse()
+                if isinstance(cur, ast.Name):
+                    if cur.id in agent_aliases or cur.id == "agent":
+                        top_attr = chain[0]
+                        if top_attr not in REAL_NS8_AGENT_EXPORTS:
+                            violations.append(
+                                f"{rel}:{node.lineno}: 'agent.{top_attr}' does NOT exist in NethServer/ns8-core"
+                            )
+                        elif len(chain) >= 2 and top_attr in submodule_exports:
+                            sub_attr = chain[1]
+                            if sub_attr not in submodule_exports[top_attr]:
+                                violations.append(
+                                    f"{rel}:{node.lineno}: 'agent.{top_attr}.{sub_attr}' does NOT exist in NethServer/ns8-core"
+                                )
+                    elif cur.id in submod_aliases:
+                        sub_name = submod_aliases[cur.id]
+                        if chain[0] not in submodule_exports[sub_name]:
+                            violations.append(
+                                f"{rel}:{node.lineno}: '{cur.id}.{chain[0]}' (agent.{sub_name}) does NOT exist in ns8-core"
+                            )
+
+            # Also inspect getattr/hasattr(agent, "...") string probes so dead/fake attributes aren't hidden
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("getattr", "hasattr"):
+                if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                    target_obj = node.args[0]
+                    attr_name = node.args[1].value
+                    if isinstance(target_obj, ast.Name) and (target_obj.id in agent_aliases or target_obj.id == "agent"):
+                        if attr_name not in REAL_NS8_AGENT_EXPORTS:
+                            violations.append(
+                                f"{rel}:{node.lineno}: {node.func.id}(agent, {attr_name!r}) probes non-existent ns8-core attribute"
+                            )
+                    elif (
+                        isinstance(target_obj, ast.Attribute)
+                        and isinstance(target_obj.value, ast.Name)
+                        and (target_obj.value.id in agent_aliases or target_obj.value.id == "agent")
+                        and target_obj.attr in submodule_exports
+                    ):
+                        if attr_name not in submodule_exports[target_obj.attr]:
+                            violations.append(
+                                f"{rel}:{node.lineno}: {node.func.id}(agent.{target_obj.attr}, {attr_name!r}) "
+                                f"probes non-existent ns8-core attribute"
+                            )
+
+    assert not violations, (
+        "Non-existent NethServer/ns8-core agent attributes referenced in imageroot/:\n"
+        + "\n".join(sorted(set(violations)))
+    )
+
+
+def test_strict_agent_mock_rejects_nonexistent_attributes_and_bad_schemas(ns8_harness) -> None:
+    """Self-test ensuring strict conftest agent raises AttributeError on fake attrs and validates task schemas."""
+    import jsonschema
+    import agent
+    import agent.ldapproxy
+    import agent.tasks
+
+    for fake_attr in ("read_input", "unbind_user_domains", "get_route_traefik_id", "log_err"):
+        with pytest.raises(AttributeError, match="has no attribute"):
+            getattr(agent, fake_attr)
+
+    with pytest.raises(AttributeError, match="has no attribute"):
+        _ = agent.ldapproxy.Ldapclient
+
+    with pytest.raises(jsonschema.ValidationError):
+        agent.tasks.run("module/traefik1", "set-route", data={"instance": "proxmox1", "insecure_skip_verify": True})
+
+    with pytest.raises(jsonschema.ValidationError):
+        agent.tasks.run("node/1", "add-public-service", data={"service": "pve", "tcp_ports": [8006]})
 
 
 def test_harness_detects_missing_dump_env_before_service_start(ns8_harness) -> None:

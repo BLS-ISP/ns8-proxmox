@@ -7,6 +7,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 
 import agent
 import agent.tasks
@@ -78,7 +79,11 @@ def main() -> None:
         if unit_src.is_file():
             os.makedirs("/etc/systemd/system", exist_ok=True)
             pathlib.Path("/etc/systemd/system/proxmox-ve.service").write_bytes(unit_src.read_bytes())
-    except OSError:
+            alias_link = f"/etc/systemd/system/{module_id}-pve.service"
+            if os.path.lexists(alias_link):
+                os.unlink(alias_link)
+            os.symlink("/etc/systemd/system/proxmox-ve.service", alias_link)
+    except (OSError, NotImplementedError):
         pass
 
     fqdn = (
@@ -89,11 +94,7 @@ def main() -> None:
     ).strip()
 
     if fqdn:
-        traefik_id = (
-            agent.resolve_agent_id("traefik@node")
-            if hasattr(agent, "resolve_agent_id")
-            else "traefik@node"
-        ) or "traefik@node"
+        traefik_id = agent.resolve_agent_id("traefik@node") or "traefik@node"
         agent.tasks.run(
             agent_id=traefik_id,
             action="set-route",
@@ -107,17 +108,13 @@ def main() -> None:
             },
         )
 
-    node_agent_id = (
-        agent.resolve_agent_id("node")
-        if hasattr(agent, "resolve_agent_id")
-        else f"node/{node_id}"
-    ) or f"node/{node_id}"
+    node_agent_id = agent.resolve_agent_id("node") or f"node/{node_id}"
     service_name = f"{module_id}-pve-emergency"
     if _env_bool("EMERGENCY_PORT_ENABLED", default=False):
         agent.tasks.run(
             agent_id=node_agent_id,
             action="add-public-service",
-            data={"service": service_name, "ports": ["8006/tcp"]},
+            data={"service": service_name, "replace_ports": True, "ports": ["8006/tcp"]},
         )
     else:
         agent.tasks.run(
@@ -126,10 +123,14 @@ def main() -> None:
             data={"service": service_name},
         )
 
+    user_domain = (os.environ.get("USER_DOMAIN") or "").strip()
+    if user_domain and _env_bool("AD_SYNC_ENABLED", default=False):
+        agent.bind_user_domains([user_domain])
+
     try:
-        subprocess.run(["systemctl", "daemon-reload"], check=False)
-        subprocess.run(["systemctl", "enable", "proxmox-ve.service"], check=False)
-        subprocess.run(["systemctl", "restart", "proxmox-ve.service"], check=False)
+        subprocess.run(["systemctl", "daemon-reload"], stdout=sys.stderr, check=False)
+        subprocess.run(["systemctl", "enable", "proxmox-ve.service"], stdout=sys.stderr, check=False)
+        subprocess.run(["systemctl", "restart", "proxmox-ve.service"], stdout=sys.stderr, check=False)
     except OSError:
         pass
 

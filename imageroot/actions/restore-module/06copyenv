@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
+import sys
 
 import agent
 
@@ -23,8 +25,15 @@ PORTABLE_ENV_KEYS = (
     "PVE_REALM",
     "PVE_REALM_TYPE",
     "ZFS_DEVICE_ARGS",
-    "PROXMOX_VE_IMAGE",
 )
+
+
+def _read_stdin_json() -> dict:
+    raw = sys.stdin.read().strip()
+    if not raw:
+        return {}
+    parsed = json.loads(raw)
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _parse_node_id(raw: str | None) -> int:
@@ -39,20 +48,12 @@ def _load_fallback_envfile() -> dict[str, str]:
     for candidate in ("environment.restore", "environment.bak", "original_environment"):
         p = pathlib.Path(candidate)
         if p.is_file():
-            if hasattr(agent, "read_envfile"):
-                return dict(agent.read_envfile(p))
-            parsed: dict[str, str] = {}
-            for raw_line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
-                line = raw_line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    parsed[k.strip()] = v.strip().strip("\"'")
-            return parsed
+            return dict(agent.read_envfile(str(p)))
     return {}
 
 
 def main() -> None:
-    data = agent.read_input() or {}
+    data = _read_stdin_json()
     prev_env: dict[str, str] = {}
 
     file_env = _load_fallback_envfile()

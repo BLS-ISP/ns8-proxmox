@@ -20,6 +20,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -32,6 +33,7 @@ DEV_ZFS_PATH = "/dev/zfs"
 SYS_MODULE_ZFS_PATH = "/sys/module/zfs"
 PROC_MODULES_PATH = "/proc/modules"
 WG0_CONF_PATH = "/etc/nethserver/wg0.conf"
+WG0_WIREGUARD_CONF_PATH = "/etc/wireguard/wg0.conf"
 
 DEFAULT_BRIDGE_NAME = "br-pve0"
 DEFAULT_PVE_BRIDGE = "vmbr1"
@@ -152,6 +154,15 @@ def get_rollback_script_path() -> str:
         return str(ns8_bin)
     local_bin = Path(__file__).resolve().parent / "ns8-pve-bridge-rollback.sh"
     return str(local_bin)
+
+
+def read_json_input() -> dict[str, Any]:
+    """Read NS8 action JSON payload safely from sys.stdin."""
+    raw = sys.stdin.read().strip()
+    if not raw:
+        return {}
+    parsed = json.loads(raw)
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def parse_bool_env(key: str, default: bool = False) -> bool:
@@ -903,26 +914,46 @@ def discover_wg_peers(
         except json.JSONDecodeError:
             pass
 
-    # 2. Parse /etc/nethserver/wg0.conf AllowedIPs entries if present
-    conf_target = wg_conf_path or WG0_CONF_PATH
-    try:
-        with open(conf_target, "r", encoding="utf-8") as fh:
-            for raw_line in fh:
-                line = raw_line.strip()
-                if line.lower().startswith("allowedips"):
-                    _, rhs = line.split("=", 1)
-                    for item in rhs.split(","):
-                        ip_part = item.strip().split("/")[0].strip()
-                        peer_nid = _node_id_from_ip(ip_part)
-                        if (
-                            peer_nid
-                            and peer_nid != nid
-                            and ip_part != own_wg
-                            and ip_part.startswith(f"{NS8_WG_SUBNET_PREFIX}.")
-                        ):
-                            peer_map.setdefault(peer_nid, ip_part)
-    except OSError:
-        pass
+    # 2. Parse WireGuard wg0.conf AllowedIPs entries if present
+    conf_candidates = [wg_conf_path] if wg_conf_path else [WG0_CONF_PATH, WG0_WIREGUARD_CONF_PATH]
+    for conf_target in conf_candidates:
+        if not conf_target:
+            continue
+        try:
+            with open(conf_target, "r", encoding="utf-8") as fh:
+                for raw_line in fh:
+                    line = raw_line.strip()
+                    if line.lower().startswith("allowedips"):
+                        _, rhs = line.split("=", 1)
+                        for item in rhs.split(","):
+                            ip_part = item.strip().split("/")[0].strip()
+                            peer_nid = _node_id_from_ip(ip_part)
+                            if (
+                                peer_nid
+                                and peer_nid != nid
+                                and ip_part != own_wg
+                                and ip_part.startswith(f"{NS8_WG_SUBNET_PREFIX}.")
+                            ):
+                                peer_map.setdefault(peer_nid, ip_part)
+        except OSError:
+            pass
+
+    # 3. Query NS8 Redis replica (node/*/vpn -> ip_address) when running inside live NS8 agent
+    if os.environ.get("REDIS_REPLICA_ADDRESS") or os.environ.get("REDIS_ADDRESS"):
+        try:
+            import agent as _ns8_agent
+
+            rdb = _ns8_agent.redis_connect(use_replica=True)
+            for pkey in rdb.scan_iter("node/*/vpn"):
+                key_str = str(pkey)
+                raw_nid = key_str.removeprefix("node/").removesuffix("/vpn")
+                if raw_nid.isdigit():
+                    pnid = int(raw_nid)
+                    vpn_ip = str(rdb.hget(key_str, "ip_address") or "").strip()
+                    if pnid != nid and vpn_ip and vpn_ip != own_wg:
+                        peer_map.setdefault(pnid, vpn_ip)
+        except Exception:
+            pass
 
     # 3. Optional WG_PEERS env list (e.g. "2:10.5.4.2,3:10.5.4.3" or JSON)
     env_peers = os.environ.get("WG_PEERS", "").strip()

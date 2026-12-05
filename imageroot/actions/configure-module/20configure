@@ -3,13 +3,23 @@
 
 from __future__ import annotations
 
+import json
 import os
+import sys
 
 import agent
 
 
+def _read_stdin_json() -> dict:
+    raw = sys.stdin.read().strip()
+    if not raw:
+        return {}
+    parsed = json.loads(raw)
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def main() -> None:
-    data = agent.read_input() or {}
+    data = _read_stdin_json()
     fqdn = str(data.get("fqdn") or "").strip()
     lets_encrypt = bool(data.get("lets_encrypt", False))
     http2https = bool(data.get("http2https", True))
