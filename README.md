@@ -1,8 +1,8 @@
-# `ns8-proxmox` — Proxmox VE 8 Module for NethServer 8
+# `ns8-proxmox` — Proxmox VE 9 Module for NethServer 8
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![NethServer 8](https://img.shields.io/badge/NethServer-8-0072CE)](https://www.nethserver.org/)
-[![Proxmox VE 8](https://img.shields.io/badge/Proxmox%20VE-8%20(Bookworm)-E57000)](https://www.proxmox.com/)
+[![Proxmox VE 9](https://img.shields.io/badge/Proxmox%20VE-9.3%20(Trixie)-E57000)](https://www.proxmox.com/)
 
 > **Sprache / Language:** [Deutsch](#deutsch--administrations--architektur-handbuch) | [English](#english--administration--architecture-guide)
 
@@ -12,7 +12,7 @@
 
 ### 1. Überblick & Kernnutzen
 
-`ns8-proxmox` rüstet ein vollwertiges **Proxmox Virtual Environment 8 (PVE)** per **1-Klick** als privilegiertes (`org.nethserver.rootfull="1"`) Modul auf bestehenden **NethServer-8-Hosts** (Rocky Linux 9 & Debian 12) nach — **ohne** Nested-Hypervisor-Zwischen-VM.
+`ns8-proxmox` rüstet ein vollwertiges **Proxmox Virtual Environment 9 (PVE 9.3, Debian 13 Trixie)** per **1-Klick** als privilegiertes (`org.nethserver.rootfull="1"`) Modul auf bestehenden **NethServer-8-Hosts** (Rocky Linux 9 & Debian 12) nach — **ohne** Nested-Hypervisor-Zwischen-VM.
 
 QEMU/KVM-Gastmaschinen und LXC-Container laufen direkt auf dem `/dev/kvm`-Kernel des NS8-Hosts bei nativer Bare-Metal-Performance und minimalem Leerlauf-Speicherbedarf. Während 100 % der täglichen VM-/LXC-Verwaltung (Erstellen, Start/Stopp, noVNC-Konsole, Snapshots, Backups) in der originalen **Proxmox-WebUI** verbleiben, dient die **NS8-Cockpit-Oberfläche** als sichere **Infrastruktur-Schaltzentrale** für Host-Netzwerk, Storage/ZFS, NS8-AD/LDAP-Anbindung, Backup-Überwachung und Multi-Node-Kopplung.
 
@@ -24,7 +24,7 @@ flowchart TB
     Traefik["NS8 Traefik Proxy<br/>HTTPS + WSS (noVNC / xterm.js)"]
     Cockpit["NS8 Cockpit UI<br/>Infrastruktur-Schaltzentrale"]
     Agent["NS8 Rootful Module Agent<br/>(imageroot actions)"]
-    Pod["Rootful Podman Systemd Container<br/>proxmox-ve.service (Debian 12 + PVE 8)"]
+    Pod["Rootful Podman Systemd Container<br/>proxmox-ve.service (Debian 13 + PVE 9)"]
     KVM["NS8 Host Kernel<br/>/dev/kvm, /dev/vhost-net, /dev/zfs"]
     NAT["Stufe 1: vmbr0 (Internes NAT)<br/>10.254.240.1/24"]
     Bridge["Stufe 2: br-pve0 -> vmbr1<br/>Echte Linux-Host-LAN-Bridge (60s Rollback)"]
@@ -62,10 +62,10 @@ Nach der Installation in der NS8-Cockpit-UI unter **Proxmox VE -> Einstellungen*
 ### 5. Die 5 Infrastruktur-Säulen im Detail
 
 #### A. Deterministische Node-Identität (`pmxcfs`-Quorum-Schutz)
-Jeder NS8-Node erhält automatisch die feste Overlay-IP `10.254.239.<NODE_ID>` und den Hostnamen `pve-node<NODE_ID>`. `ns8-pve-preinit.service` setzt diese Zuordnung **vor** dem Start von `pve-cluster.service` in `/etc/hosts` und auf Loopback, sodass das Proxmox-Cluster-Dateisystem (`/etc/pve` FUSE) bei Podman- oder Server-Neustarts niemals das Quorum verliert.
+Jeder NS8-Node erhält automatisch die feste Overlay-IP `10.254.239.<NODE_ID>` und den Hostnamen `pve-node<NODE_ID>`. `ns8-pve-preinit.service` setzt diese Zuordnung **vor** dem Start von `pve-cluster.service` in `/etc/hosts` und auf dem dedizierten Nicht-Loopback-Interface `ns8pve0`, sodass das Proxmox-Cluster-Dateisystem (`/etc/pve` FUSE) bei Podman- oder Server-Neustarts niemals das Quorum verliert.
 
-#### B. NS8-Benutzerdomänen (Samba AD / OpenLDAP)
-Unter **Einstellungen** lässt sich eine vorhandene NS8-Benutzerdomäne per 1-Klick als Authentifizierungs-Realm in Proxmox synchronisieren (`sync-user-domain`). Der lokale `root@pam`-Zugang bleibt als Fallback jederzeit erhalten.
+#### B. NS8-Benutzerdomänen (Samba AD / OpenLDAP) & Auto-ACL
+Unter **Einstellungen** lässt sich eine vorhandene NS8-Benutzerdomäne per 1-Klick als Authentifizierungs-Realm in Proxmox synchronisieren (`sync-user-domain`), inklusive automatischer Firewall-Freischaltung zu `ns8-ldapproxy` und Vergabe der `Administrator`-Rolle auf `/` für konfigurierte Domänen-Benutzer und -Gruppen. Zudem kann optional ein Notfall-Passwort für `root@pam` gesetzt werden.
 
 #### C. Zweistufiges VM-Netzwerk mit 60-Sekunden-Auto-Rollback
 - **Stufe 1 — Internes NAT (`vmbr0`, Standard):** Risikofreier Sofortstart (`10.254.240.1/24` mit MASQUERADE). Verändert keine aktive Host-Netzwerkkarte und ist zu 100 % kompatibel mit strengen MAC-Filtern bei Cloud-/Dedicated-Providern (z. B. Hetzner, OVH).
@@ -92,7 +92,7 @@ Unter **Einstellungen** lässt sich eine vorhandene NS8-Benutzerdomäne per 1-Kl
 
 ### 1. Overview & Value Proposition
 
-`ns8-proxmox` adds a genuine **Proxmox Virtual Environment 8 (PVE)** stack via **1-click** as a privileged (`org.nethserver.rootfull="1"`) NethServer 8 community module on standard **Rocky Linux 9** and **Debian 12** hosts — **without** a nested hypervisor VM.
+`ns8-proxmox` adds a genuine **Proxmox Virtual Environment 9 (PVE 9.3, Debian 13 Trixie)** stack via **1-click** as a privileged (`org.nethserver.rootfull="1"`) NethServer 8 community module on standard **Rocky Linux 9** and **Debian 12** hosts — **without** a nested hypervisor VM.
 
 QEMU/KVM virtual machines and LXC containers execute directly against the NS8 host kernel (`/dev/kvm`) for native hardware performance and minimal idle RAM overhead. All day-to-day VM and LXC lifecycle operations stay 100% inside the native **Proxmox WebUI**, while the **NS8 Cockpit UI** serves strictly as the **Infrastructure Control Center** for Traefik ingress, NS8 AD/LDAP authentication, safe host LAN bridging, optional Host-ZFS provisioning, backup safety, and WireGuard multi-node networking.
 
@@ -128,7 +128,7 @@ ns8-proxmox/
 ├── build-images.sh            # Builds both proxmox-ve runtime & NS8 module images
 ├── docs/intent/ns8-proxmox.md # Confirmed Statement of Intent
 ├── specs/                     # Detailed technical specifications (SPEC-*.md)
-├── pve-container/             # Debian 12 + Proxmox VE 8 systemd runtime container
+├── pve-container/             # Debian 13 (Trixie) + Proxmox VE 9 systemd runtime container
 ├── imageroot/                 # NS8 rootfull systemd unit, actions, Restic hooks & helpers
 ├── ui/                        # NS8 Cockpit Vue 2 / Carbon Infrastructure Control Center
 └── tests/                     # Zero-daemon pytest & NS8 architectural audit suite

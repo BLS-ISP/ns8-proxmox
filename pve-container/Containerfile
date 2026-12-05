@@ -1,7 +1,7 @@
-# Proxmox VE 8 Userspace Runtime Container for NethServer 8 (rootfull Podman)
+# Proxmox VE 9 Userspace Runtime Container for NethServer 8 (rootfull Podman)
 # Runs directly on the NS8 host kernel (/dev/kvm) without a nested hypervisor VM.
 
-FROM docker.io/library/debian:bookworm
+FROM docker.io/library/debian:trixie
 
 ENV DEBIAN_FRONTEND=noninteractive \
     container=podman \
@@ -31,14 +31,25 @@ RUN apt-get update && \
         locales && \
     rm -rf /var/lib/apt/lists/*
 
-# 2. Configure official Proxmox VE 8 (Bookworm) No-Subscription repository,
-#    prevent service auto-start during OCI image build, and sanitize /etc/pve + /etc/corosync
-#    so pmxcfs FUSE mounts cleanly in standalone quorate mode on first boot.
-RUN curl -fsSL https://enterprise.proxmox.com/debian/proxmox-release-bookworm.gpg \
-        -o /etc/apt/trusted.gpg.d/proxmox-release-bookworm.gpg && \
-    chmod 0644 /etc/apt/trusted.gpg.d/proxmox-release-bookworm.gpg && \
-    echo "deb http://download.proxmox.com/debian/pve bookworm pve-no-subscription" \
-        > /etc/apt/sources.list.d/pve-no-subscription.list && \
+# 2. Configure official Proxmox VE 9 (Debian 13 Trixie) No-Subscription DEB822 repository,
+#    pin Proxmox's patched ifupdown2, prevent service auto-start during OCI image build,
+#    and sanitize /etc/pve + /etc/corosync so pmxcfs FUSE mounts cleanly in standalone quorate mode.
+RUN curl -fsSL https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg \
+        -o /usr/share/keyrings/proxmox-archive-keyring.gpg && \
+    test -s /usr/share/keyrings/proxmox-archive-keyring.gpg && \
+    chmod 0644 /usr/share/keyrings/proxmox-archive-keyring.gpg && \
+    printf '%s\n' \
+        'Types: deb' \
+        'URIs: http://download.proxmox.com/debian/pve' \
+        'Suites: trixie' \
+        'Components: pve-no-subscription' \
+        'Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg' \
+        > /etc/apt/sources.list.d/proxmox.sources && \
+    printf '%s\n' \
+        'Package: ifupdown2' \
+        'Pin: origin download.proxmox.com' \
+        'Pin-Priority: 1001' \
+        > /etc/apt/preferences.d/proxmox-ifupdown2 && \
     printf 'path-include=/usr/share/doc/pve-manager/*\n' > /etc/dpkg/dpkg.cfg.d/99-pve-aplinfo && \
     mkdir -p /usr/share/doc/pve-manager && \
     touch /usr/share/doc/pve-manager/aplinfo.dat /proxmox_install_mode && \
@@ -49,6 +60,7 @@ RUN curl -fsSL https://enterprise.proxmox.com/debian/proxmox-release-bookworm.gp
     echo "samba-common samba-common/workgroup string WORKGROUP" | debconf-set-selections && \
     echo "samba-common samba-common/dhcp boolean false" | debconf-set-selections && \
     apt-get update && \
+    # Note: in Proxmox VE 9 (Trixie), pve-manager 9.x provides /usr/bin/vzdump directly
     apt-get install -y --no-install-recommends \
         pve-manager \
         qemu-server \
@@ -64,16 +76,15 @@ RUN curl -fsSL https://enterprise.proxmox.com/debian/proxmox-release-bookworm.gp
         pve-i18n \
         lxc-pve \
         lxcfs \
-        vzdump \
         ifupdown2 \
         zfsutils-linux && \
     rm -f /proxmox_install_mode \
           /usr/sbin/policy-rc.d \
           /etc/corosync/corosync.conf \
-          /etc/apt/sources.list.d/pve-enterprise.list \
           /etc/apt/sources.list.d/pve-enterprise.sources \
-          /etc/apt/sources.list.d/ceph.list \
-          /etc/apt/sources.list.d/ceph.sources && \
+          /etc/apt/sources.list.d/pve-enterprise.list \
+          /etc/apt/sources.list.d/ceph.sources \
+          /etc/apt/sources.list.d/ceph.list && \
     rm -rf /etc/pve && \
     mkdir -p /etc/pve && \
     chown root:www-data /etc/pve && \
@@ -82,11 +93,19 @@ RUN curl -fsSL https://enterprise.proxmox.com/debian/proxmox-release-bookworm.gp
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-# 3. Mask host-hardware / udev / ZFS-boot systemd units that block network.target or local-fs.target
-#    inside a rootful container (notably ifupdown2-pre.service udevadm settle 180s timeout),
-#    and provide container-safe overrides for networking.service, pve-cluster.service, and lxcfs.service.
+# 3. Mask host-hardware / udev / TPM2 / firstboot / ZFS-boot systemd units (systemd 257 on Trixie)
+#    that block network.target or local-fs.target inside a rootful container (notably
+#    ifupdown2-pre.service udevadm settle 180s timeout), and provide container-safe overrides
+#    for networking.service, pve-cluster.service, and lxcfs.service.
 RUN systemctl mask \
         systemd-remount-fs.service \
+        systemd-firstboot.service \
+        systemd-tpm2-setup.service \
+        systemd-tpm2-setup-early.service \
+        systemd-pcrphase.service \
+        systemd-pcrphase-sysinit.service \
+        systemd-pcrmachine.service \
+        systemd-pcrfs-root.service \
         dev-hugepages.mount \
         sys-kernel-config.mount \
         sys-kernel-debug.mount \
@@ -190,8 +209,8 @@ RUN sed -i 's/\r$//' \
 EXPOSE 8006
 
 LABEL org.opencontainers.image.source="https://github.com/BLS-ISP/ns8-proxmox" \
-      org.opencontainers.image.title="NethServer 8 Proxmox VE 8 Runtime" \
-      org.opencontainers.image.description="Debian 12 systemd container running Proxmox VE 8 userspace on NS8 host KVM" \
+      org.opencontainers.image.title="NethServer 8 Proxmox VE 9 Runtime" \
+      org.opencontainers.image.description="Debian 13 (Trixie) systemd container running Proxmox VE 9 userspace on NS8 host KVM" \
       org.opencontainers.image.vendor="BLS-ISP" \
       org.opencontainers.image.licenses="GPL-3.0-or-later"
 

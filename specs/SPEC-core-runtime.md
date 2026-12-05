@@ -7,18 +7,18 @@
 
 ## 1. Objective
 
-Provide a 1-click installable, privileged (`org.nethserver.rootfull="1"`) NethServer 8 module that runs genuine Proxmox VE 8 inside a Debian 12 systemd Podman container directly on the NS8 host kernel (`/dev/kvm`), with deterministic node addressing for `pmxcfs` quorum stability, Traefik HTTPS + WebSocket reverse proxying, and an optional firewall-gated emergency port `8006/tcp`.
+Provide a 1-click installable, privileged (`org.nethserver.rootfull="1"`) NethServer 8 module that runs genuine Proxmox VE 9 inside a Debian 13 (Trixie) systemd Podman container directly on the NS8 host kernel (`/dev/kvm`), with deterministic node addressing for `pmxcfs` quorum stability, Traefik HTTPS + WebSocket reverse proxying, and an optional firewall-gated emergency port `8006/tcp`.
 
 ---
 
 ## 2. Container Runtime Architecture (`pve-container/`)
 
 ### 2.1 Base Image & Packages (`pve-container/Containerfile`)
-- **Base:** `docker.io/library/debian:bookworm` configured for rootful Podman systemd execution (`STOPSIGNAL SIGRTMIN+3`, `ENTRYPOINT ["/sbin/init"]`).
-- **Repository:** Official Proxmox VE 8 Bookworm `pve-no-subscription` repository signed with `/etc/apt/trusted.gpg.d/proxmox-release-bookworm.gpg`. Enterprise Nag/repo files (`/etc/apt/sources.list.d/pve-enterprise.list`, `ceph.list`) and any stray `/etc/corosync/corosync.conf` are removed during image build, and `/etc/pve` is sanitized to an empty `0750 root:www-data` directory so `pmxcfs` FUSE mounts cleanly on first boot.
-- **Container Systemd Hygiene:** Masks host-only units that block `network.target` or `local-fs.target` in containers (`ifupdown2-pre.service` `udevadm settle`, `systemd-udevd*`, `zfs-import-*`, `zfs-mount.service`, `systemd-sysctl.service`) and provides container-safe overrides for `networking.service`, `pve-cluster.service`, and `lxcfs.service`.
+- **Base:** `docker.io/library/debian:trixie` configured for rootful Podman systemd 257 execution (`STOPSIGNAL SIGRTMIN+3`, `ENTRYPOINT ["/sbin/init"]`).
+- **Repository:** Official Proxmox VE 9 (Debian 13 Trixie) DEB822 `pve-no-subscription` repository (`/etc/apt/sources.list.d/proxmox.sources`) signed with `/usr/share/keyrings/proxmox-archive-keyring.gpg` (`proxmox-archive-keyring-trixie.gpg`), with Proxmox's `ifupdown2` pinned via `/etc/apt/preferences.d/proxmox-ifupdown2`. Enterprise repo files (`pve-enterprise.sources`, `pve-enterprise.list`, `ceph.sources`, `ceph.list`) and any stray `/etc/corosync/corosync.conf` are removed during image build, and `/etc/pve` is sanitized to an empty `0750 root:www-data` directory so `pmxcfs` FUSE mounts cleanly on first boot.
+- **Container Systemd Hygiene:** Masks host-only units that block `network.target` or `local-fs.target` in containers (`ifupdown2-pre.service` `udevadm settle`, `systemd-udevd*`, `systemd-firstboot.service`, `systemd-tpm2-setup*`, `zfs-import-*`, `zfs-mount.service`, `systemd-sysctl.service`) and provides container-safe overrides for `networking.service`, `pve-cluster.service`, and `lxcfs.service`.
 - **Installed Userspace Stack (no nested kernel image):**
-  - `pve-manager`, `qemu-server`, `pve-container`, `pve-cluster`, `corosync`, `pve-firewall`, `proxmox-backup-client`, `novnc-pve`, `pve-xtermjs`, `zfsutils-linux` (userspace client tools), `lxc-pve`, `lxcfs`, `vzdump`, `ifupdown2`, `iproute2`, `iptables`, `nftables`, `bridge-utils`, `sqlite3`, `jq`, `curl`, `socat`, `fuse3`.
+  - `pve-manager` (9.3.x, providing `vzdump`), `qemu-server`, `pve-container`, `pve-cluster`, `corosync`, `pve-firewall`, `proxmox-backup-client`, `novnc-pve`, `pve-xtermjs`, `zfsutils-linux` (userspace client tools), `lxc-pve`, `lxcfs`, `ifupdown2`, `iproute2`, `iptables`, `nftables`, `bridge-utils`, `sqlite3`, `jq`, `curl`, `socat`, `fuse3`.
 
 ### 2.2 Pre-Init Stabilization (`ns8-pve-preinit.service` / `ns8-pve-preinit.sh`)
 - **Ordering:** `Before=network-pre.target network.target networking.service pve-cluster.service corosync.service pvedaemon.service pveproxy.service` and `RequiredBy=pve-cluster.service`.
@@ -118,4 +118,4 @@ Provide a 1-click installable, privileged (`org.nethserver.rootfull="1"`) NethSe
   - `org.nethserver.tcp-ports-demand="1"`
   - `org.nethserver.authorizations="traefik@node:routeadm node:fwadm cluster:accountconsumer"`
   - `org.nethserver.images="ghcr.io/bls-isp/proxmox-ve:latest"`
-- **Live-Boot CI Smoke Gate:** Before publishing OCI images to GHCR, `.github/workflows/build-images.yml` boots `proxmox-ve` in rootful Podman (`--privileged --systemd=always --device=/dev/fuse --device=/dev/net/tun`) and asserts `mountpoint -q /etc/pve`, `test -f /etc/pve/.version`, `pvesh get /version`, `pvesh create /access/domains`, and HTTP 200 on `https://127.0.0.1:8006/`.
+- **Live-Boot CI Smoke Gate:** Before publishing OCI images to GHCR, `.github/workflows/build-images.yml` boots `proxmox-ve` in rootful Podman (`--privileged --systemd=always --device=/dev/fuse --device=/dev/net/tun`) and asserts `mountpoint -q /etc/pve`, `test -f /etc/pve/.version`, `pvesh get /version` (`startswith("9.")`), `pvesh create /access/domains` + `Administrator` ACL, `POST /api2/json/access/ticket`, container restart persistence (`podman restart`), and HTTP 200 on `https://127.0.0.1:8006/`.

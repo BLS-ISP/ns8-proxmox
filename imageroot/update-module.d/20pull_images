@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Clean stale PROXMOX_VE_IMAGE override, pull updated image from agent.env, and restart service."""
+"""Upgrade Proxmox VE container image during NS8 update-module (1.0.x -> 1.1.0+).
+
+Reads `PROXMOX_VE_IMAGE` directly from `state/agent.env` (if defined there, clearing any stale
+override in `state/environment`) or from the freshly updated `state/environment` file on disk
+(never trusting a stale pre-update `os.environ` value), pulls the updated image, refreshes
+`/etc/systemd/system/proxmox-ve.service`, restarts the service if active, and waits for `/etc/pve/.version`.
+"""
 
 from __future__ import annotations
 
@@ -10,29 +16,59 @@ import sys
 
 import agent
 
+_BIN_DIR = str(pathlib.Path(__file__).resolve().parents[1] / "bin")
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
 
-def _resolve_updated_image(state_dir: pathlib.Path) -> str:
+import pve_api  # noqa: E402
+
+
+def _read_agent_env_image(state_dir: pathlib.Path, module_id: str) -> str:
     for cand in (
+        pathlib.Path("agent.env"),
         state_dir / "agent.env",
-        pathlib.Path(f"/var/lib/nethserver/{os.environ.get('MODULE_ID', 'proxmox1')}/state/agent.env"),
+        pathlib.Path(f"/var/lib/nethserver/{module_id}/state/agent.env"),
     ):
         if cand.is_file():
             env_map = agent.read_envfile(str(cand))
             img = (env_map.get("PROXMOX_VE_IMAGE") or "").strip()
             if img:
                 return img
-    return os.environ.get("PROXMOX_VE_IMAGE", "ghcr.io/bls-isp/proxmox-ve:latest").strip()
+    return ""
+
+
+def _read_disk_env_image(state_dir: pathlib.Path, module_id: str) -> str:
+    for cand in (
+        pathlib.Path("environment"),
+        state_dir / "environment",
+        pathlib.Path(f"/var/lib/nethserver/{module_id}/state/environment"),
+    ):
+        if cand.is_file():
+            env_map = agent.read_envfile(str(cand))
+            img = (env_map.get("PROXMOX_VE_IMAGE") or "").strip()
+            if img:
+                return img
+    return ""
 
 
 def main() -> int:
     module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
     state_dir = pathlib.Path(os.environ.get("AGENT_STATE_DIR", ".")).resolve()
 
-    # Delete any stale pinned PROXMOX_VE_IMAGE= line from state/environment so state/agent.env wins
-    agent.unset_env("PROXMOX_VE_IMAGE")
-    agent.dump_env()
+    agent_env_img = _read_agent_env_image(state_dir, module_id)
+    if agent_env_img:
+        # Remove any stale pinned PROXMOX_VE_IMAGE= line from state/environment so agent.env wins
+        agent.unset_env("PROXMOX_VE_IMAGE")
+        agent.dump_env()
+        image = agent_env_img
+    else:
+        # In NS8 05pullimages, mset_env writes the new PROXMOX_VE_IMAGE to state/environment on disk
+        disk_env_img = _read_disk_env_image(state_dir, module_id)
+        image = disk_env_img or os.environ.get("PROXMOX_VE_IMAGE", "ghcr.io/bls-isp/proxmox-ve:latest").strip()
+        if disk_env_img:
+            agent.set_env("PROXMOX_VE_IMAGE", disk_env_img)
+            agent.dump_env()
 
-    image = _resolve_updated_image(state_dir)
     cp = subprocess.run(["podman", "pull", image], stdout=sys.stderr, check=False)
     if cp.returncode != 0:
         return cp.returncode
@@ -50,11 +86,26 @@ def main() -> int:
     except (OSError, NotImplementedError):
         pass
 
+    was_active = False
     try:
+        cp_active = subprocess.run(
+            ["systemctl", "is-active", "proxmox-ve.service"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        was_active = cp_active.returncode == 0
         subprocess.run(["systemctl", "daemon-reload"], stdout=sys.stderr, check=False)
         subprocess.run(["systemctl", "try-restart", "proxmox-ve.service"], stdout=sys.stderr, check=False)
     except OSError:
         pass
+
+    if was_active:
+        try:
+            timeout_sec = float(os.environ.get("PVE_READY_TIMEOUT_SEC", "45"))
+        except ValueError:
+            timeout_sec = 45.0
+        pve_api.wait_for_pmxcfs_online(module_id, timeout_sec=timeout_sec, poll_interval_sec=1.0)
 
     return 0
 

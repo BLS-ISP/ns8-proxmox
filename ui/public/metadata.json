@@ -1,9 +1,9 @@
 {
   "name": "Proxmox VE",
-  "upstream_name": "Proxmox VE 8",
+  "upstream_name": "Proxmox VE 9",
   "description": {
-    "en": "1-click Proxmox VE KVM/LXC hypervisor with NS8 infrastructure control center (Host-LAN-Bridge, ZFS, WireGuard Multi-Node, AD/LDAP sync, and Backup Guard)",
-    "de": "1-Klick Proxmox-VE-KVM/LXC-Hypervisor mit NS8-Infrastruktur-Schaltzentrale (Host-LAN-Bridge, ZFS, WireGuard-Multi-Node, AD/LDAP-Sync und Backup-Warnampel)"
+    "en": "1-click Proxmox VE 9 KVM/LXC hypervisor with NS8 infrastructure control center (Host-LAN-Bridge, ZFS, WireGuard Multi-Node, AD/LDAP sync, and Backup Guard)",
+    "de": "1-Klick Proxmox-VE-9-KVM/LXC-Hypervisor mit NS8-Infrastruktur-Schaltzentrale (Host-LAN-Bridge, ZFS, WireGuard-Multi-Node, AD/LDAP-Sync und Backup-Warnampel)"
   },
   "categories": [
     "administration",

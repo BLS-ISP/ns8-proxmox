@@ -309,13 +309,14 @@
   },
   "about": {
     "title": "About",
+    "upstream_version": "Upstream Hypervisor",
     "container_source": "Module Image Source",
     "license": "License",
     "authors": "Authors",
     "documentation": "Documentation",
     "bug_tracker": "Bug Tracker",
     "source_code": "Source Code",
-    "architecture_summary_title": "NethServer 8 + Proxmox VE Integration",
-    "architecture_summary_description": "Runs genuine Proxmox VE 8 directly on /dev/kvm in a rootful systemd container with deterministic overlay IP addressing, NS8 Traefik WebSocket routing, Samba AD/LDAP realm synchronization, safe 2-stage VM networking, optional Host-ZFS, and 2-stage WireGuard multi-node support."
+    "architecture_summary_title": "NethServer 8 + Proxmox VE 9 Integration",
+    "architecture_summary_description": "Runs genuine Proxmox VE 9 (Debian 13 Trixie) directly on /dev/kvm in a rootful systemd container with deterministic overlay IP addressing, NS8 Traefik WebSocket routing, Samba AD/LDAP realm synchronization, safe 2-stage VM networking, optional Host-ZFS, and 2-stage WireGuard multi-node support."
   }
 }

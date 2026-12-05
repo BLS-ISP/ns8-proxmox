@@ -421,8 +421,19 @@ def test_lf_only_line_endings_and_root_containerfile() -> None:
 
 
 def test_pve_container_runtime_units_and_scripts() -> None:
-    """Verify pve-container runtime image, deterministic preinit unit, NAT vmbr0, and API token bootstrap."""
+    """Verify PVE 9 (Debian 13 Trixie) runtime image, deterministic preinit unit, NAT vmbr0, and CI gates."""
     pve_cf = (PVE_CONTAINER / "Containerfile").read_text(encoding="utf-8")
+    assert "debian:trixie" in pve_cf, "pve-container/Containerfile must use Debian 13 (debian:trixie) for Proxmox VE 9"
+    assert "debian:bookworm" not in pve_cf, "Stale debian:bookworm base image reference found in pve-container/Containerfile"
+    assert "proxmox-archive-keyring-trixie.gpg" in pve_cf, (
+        "pve-container/Containerfile must fetch official proxmox-archive-keyring-trixie.gpg"
+    )
+    assert "Suites: trixie" in pve_cf and "pve-no-subscription" in pve_cf, (
+        "pve-container/Containerfile must configure DEB822 Suites: trixie pve-no-subscription repository"
+    )
+    assert "pve-enterprise.sources" in pve_cf, (
+        "pve-container/Containerfile must remove pve-enterprise.sources so PVE 9 shows no unauthorized repo errors"
+    )
     assert "STOPSIGNAL SIGRTMIN+3" in pve_cf
     assert "/sbin/init" in pve_cf
     for pkg in ("pve-manager", "qemu-server", "pve-container", "pve-cluster", "corosync", "novnc-pve", "zfsutils-linux"):
@@ -449,11 +460,17 @@ def test_pve_container_runtime_units_and_scripts() -> None:
         "ns8-pve-preinit.sh must NOT bind PVE_NODE_IP to loopback 'dev lo' (breaks pmxcfs/corosync non-loopback check)"
     )
 
-    # CI workflow must include live-boot pmxcfs, pvesh realm/user/ACL, & /access/ticket login smoke gate
+    # CI workflow must include live-boot PVE 9.x version gate, restart persistence, & /access/ticket smoke gate
     ci_wf = (REPO_ROOT / ".github" / "workflows" / "build-images.yml").read_text(encoding="utf-8")
     assert "/etc/pve" in ci_wf and "/access/domains" in ci_wf and "/access/ticket" in ci_wf and "8006" in ci_wf, (
         ".github/workflows/build-images.yml must include live-boot smoke test verifying /etc/pve mount, "
         "pvesh /access/domains + user/ACL, /access/ticket login ticket generation, and https://127.0.0.1:8006"
+    )
+    assert 'startswith("9.")' in ci_wf or "startswith('9.')" in ci_wf, (
+        ".github/workflows/build-images.yml must assert Proxmox VE 9.x version via startswith(\"9.\")"
+    )
+    assert "podman restart" in ci_wf, (
+        ".github/workflows/build-images.yml must test container restart persistence (podman restart)"
     )
 
 
@@ -502,6 +519,15 @@ def test_ui_no_create_success_notification_and_i18n_complete() -> None:
     en_keys = _flatten_keys(json.loads((UI_DIR / "public/i18n/en/translation.json").read_text(encoding="utf-8")))
     de_keys = _flatten_keys(json.loads((UI_DIR / "public/i18n/de/translation.json").read_text(encoding="utf-8")))
     assert en_keys == de_keys, f"EN/DE i18n key mismatch: only_en={sorted(en_keys - de_keys)}, only_de={sorted(de_keys - en_keys)}"
+
+    for ui_meta in (
+        UI_DIR / "public/metadata.json",
+        UI_DIR / "public/i18n/en/translation.json",
+        UI_DIR / "public/i18n/de/translation.json",
+    ):
+        assert "Proxmox VE 8" not in ui_meta.read_text(encoding="utf-8"), (
+            f"Stale 'Proxmox VE 8' label found in {ui_meta.relative_to(REPO_ROOT)} (must reflect Proxmox VE 9)"
+        )
 
 
 def _extract_braced_block(source: str, header_pattern: str) -> str:

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # build-images.sh
-# Builds both the Proxmox VE 8 runtime container image (`proxmox-ve`) and the
+# Builds both the Proxmox VE 9 runtime container image (`proxmox-ve`) and the
 # root NethServer 8 module image (`proxmox`).
 
 set -euo pipefail
@@ -50,7 +50,7 @@ if [[ "${FORCE_UI_BUILD}" == "1" || ! -f "ui/dist/index.html" ]]; then
     fi
 fi
 
-# 2. Build the Proxmox VE 8 userspace runtime container image (pve-container/)
+# 2. Build the Proxmox VE 9 userspace runtime container image (pve-container/)
 echo "==> Building Proxmox VE runtime container image: ${PVE_RUNTIME_IMAGE}"
 "${CONTAINER_ENGINE}" build \
     --force-rm \

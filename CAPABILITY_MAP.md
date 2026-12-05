@@ -9,7 +9,7 @@
 ## 1. Architectural Boundaries
 
 ### In Scope
-1. **1-Click Proxmox VE 8 Runtime on NS8:** Rootful systemd Podman container (`pve-container/`) running genuine Proxmox VE 8 userspace (`pve-manager`, `qemu-server`, `pve-container`, `pve-cluster`, `corosync`, `pve-firewall`, `novnc-pve`, `pve-xtermjs`, `proxmox-backup-client`, `zfsutils-linux`) directly against the NS8 host kernel (`/dev/kvm`, `/dev/vhost-net`, `/dev/net/tun`, `/dev/fuse`) on Rocky Linux 9 and Debian 12.
+1. **1-Click Proxmox VE 9 Runtime on NS8:** Rootful systemd Podman container (`pve-container/`, Debian 13 Trixie) running genuine Proxmox VE 9 userspace (`pve-manager`, `qemu-server`, `pve-container`, `pve-cluster`, `corosync`, `pve-firewall`, `novnc-pve`, `pve-xtermjs`, `proxmox-backup-client`, `zfsutils-linux`) directly against the NS8 host kernel (`/dev/kvm`, `/dev/vhost-net`, `/dev/net/tun`, `/dev/fuse`) on Rocky Linux 9 and Debian 12 hosts.
 2. **Deterministic Node Identity (`pmxcfs` Quorum Stability):** Deterministic overlay IP `10.254.239.<NODE_ID>` and hostname `pve-node<NODE_ID>` injected before `pve-cluster.service` starts so `/etc/pve` FUSE (`pmxcfs`) never loses quorum across Podman restarts.
 3. **Traefik Ingress & Emergency Console Access:** Dedicated HTTPS Traefik route (`https://127.0.0.1:${TCP_PORT}`, `skip_cert_verify: True`) supporting WebSockets for noVNC and xterm.js, plus an optional firewall-gated host port `8006/tcp` (`emergency_port_enabled`).
 4. **NS8 User-Domain Sync & Backup Separation Guard:**

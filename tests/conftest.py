@@ -1613,7 +1613,7 @@ class NS8MockHarness:
                 return 0, json.dumps(entry), ""
 
         if path == "/version":
-            return 0, json.dumps({"version": "8.3.0", "release": "8.3"}), ""
+            return 0, json.dumps({"version": "9.3.0", "release": "9.3"}), ""
         if path == "/cluster/status":
             return 0, json.dumps([{"type": "node", "name": os.environ.get("PVE_HOSTNAME", "pve-node1"), "online": 1}]), ""
         if path == "/nodes":

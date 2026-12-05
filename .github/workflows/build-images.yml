@@ -58,7 +58,7 @@ jobs:
           if-no-files-found: error
 
   build-images:
-    name: Build Proxmox VE Runtime & NS8 Module OCI Images
+    name: Build Proxmox VE 9 Runtime & NS8 Module OCI Images
     needs: verify
     runs-on: ubuntu-latest
     permissions:
@@ -101,7 +101,7 @@ jobs:
           chmod +x build-images.sh
           ./build-images.sh
 
-      - name: Live-boot Proxmox VE container smoke test (pmxcfs, AD user/ACL, PAM login ticket, https:8006)
+      - name: Live-boot Proxmox VE 9 container smoke test (pmxcfs, PVE 9.x, AD/ACL, ticket, restart)
         env:
           PVE_IMAGE: ${{ steps.build.outputs.pve_image }}
         run: |
@@ -117,7 +117,7 @@ jobs:
             sudo podman rm -f pve-ci-smoke >/dev/null 2>&1 || true
           }
           dump_diagnostics() {
-            echo "::error::Proxmox VE live-boot smoke test failed — dumping container diagnostics"
+            echo "::error::Proxmox VE 9 live-boot smoke test failed — dumping container diagnostics"
             sudo podman ps -a || true
             sudo podman logs pve-ci-smoke || true
             sudo podman exec pve-ci-smoke systemctl --failed --no-pager || true
@@ -127,6 +127,24 @@ jobs:
             sudo podman exec pve-ci-smoke cat /etc/hosts || true
             sudo podman exec pve-ci-smoke ip addr show || true
             sudo podman exec pve-ci-smoke ls -la /etc/pve /var/lib/pve-cluster || true
+          }
+          wait_pve_ready() {
+            local label="$1"
+            local ready=0
+            for attempt in $(seq 1 45); do
+              if sudo podman exec pve-ci-smoke bash -c \
+                   'mountpoint -q /etc/pve && test -f /etc/pve/.version && test -s /var/lib/pve-cluster/ns8-api.token' \
+                 && sudo podman exec pve-ci-smoke curl -skf https://127.0.0.1:8006/ >/dev/null 2>&1; then
+                ready=1
+                echo "==> [${label}] Proxmox VE 9 services online after $((attempt * 2))s!"
+                break
+              fi
+              sleep 2
+            done
+            if [[ "${ready}" != "1" ]]; then
+              echo "Timed out waiting for Proxmox VE 9 container readiness (${label}) after 90s"
+              return 1
+            fi
           }
           trap cleanup EXIT
           trap dump_diagnostics ERR
@@ -145,33 +163,19 @@ jobs:
             -p 127.0.0.1:18006:8006 \
             "${PVE_IMAGE}"
 
-          echo "==> Waiting up to 90s for pmxcfs (/etc/pve), API token, and pveproxy (:8006)..."
-          READY=0
-          for attempt in $(seq 1 45); do
-            if sudo podman exec pve-ci-smoke bash -c \
-                 'mountpoint -q /etc/pve && test -f /etc/pve/.version && test -s /var/lib/pve-cluster/ns8-api.token' \
-               && sudo podman exec pve-ci-smoke curl -skf https://127.0.0.1:8006/ >/dev/null 2>&1; then
-              READY=1
-              echo "==> Proxmox VE services online after $((attempt * 2))s!"
-              break
-            fi
-            sleep 2
-          done
+          wait_pve_ready "initial-boot"
 
-          if [[ "${READY}" != "1" ]]; then
-            echo "Timed out waiting for Proxmox VE container readiness after 90s"
-            false
-          fi
-
-          echo "==> [1/5] Verifying pmxcfs FUSE mount (/etc/pve & /etc/pve/.version)..."
+          echo "==> [1/6] Verifying pmxcfs FUSE mount (/etc/pve & /etc/pve/.version)..."
           sudo podman exec pve-ci-smoke mountpoint -q /etc/pve
           sudo podman exec pve-ci-smoke test -f /etc/pve/.version
           sudo podman exec pve-ci-smoke cat /etc/pve/.members
 
-          echo "==> [2/5] Verifying pvesh get /version..."
-          sudo podman exec pve-ci-smoke pvesh get /version --output-format json
+          echo "==> [2/6] Verifying Proxmox VE 9.x version..."
+          VER_JSON="$(sudo podman exec pve-ci-smoke pvesh get /version --output-format json)"
+          echo "Detected PVE version payload: ${VER_JSON}"
+          sudo podman exec pve-ci-smoke pvesh get /version --output-format json | jq -e '.version | startswith("9.")'
 
-          echo "==> [3/5] Verifying PVE::Auth::AD realm + sync-defaults-options + user & Administrator ACL..."
+          echo "==> [3/6] Verifying PVE::Auth::AD realm + sync-defaults-options + user & Administrator ACL..."
           sudo podman exec pve-ci-smoke pvesh create /access/domains \
             --realm ad.bls-isp.test \
             --type ad \
@@ -186,10 +190,8 @@ jobs:
           echo "${USER_JSON}"
           ACL_JSON="$(sudo podman exec pve-ci-smoke pvesh get /access/acl --output-format json)"
           grep -qF "genera@ad.bls-isp.test" <<< "${ACL_JSON}"
-          sudo podman exec pve-ci-smoke pveum user delete genera@ad.bls-isp.test
-          sudo podman exec pve-ci-smoke pvesh delete /access/domains/ad.bls-isp.test
 
-          echo "==> [4/5] Verifying root@pam chpasswd + interactive login ticket via pvesh and HTTPS API..."
+          echo "==> [4/6] Verifying root@pam chpasswd + interactive login ticket via pvesh and HTTPS API..."
           SMOKE_ROOT_PW="CiSmoke-$(openssl rand -hex 10)"
           printf 'root:%s\n' "${SMOKE_ROOT_PW}" | sudo podman exec -i pve-ci-smoke chpasswd
           TICKET_CLI="$(sudo podman exec pve-ci-smoke pvesh create /access/ticket \
@@ -203,15 +205,29 @@ jobs:
             --data-urlencode "password=${SMOKE_ROOT_PW}")"
           grep -qF 'PVE:root@pam:' <<< "${TICKET_HTTP}"
           grep -qF '"CSRFPreventionToken"' <<< "${TICKET_HTTP}"
-          echo "==> Interactive root@pam ticket & CSRF token verified over HTTPS (:8006 -> :18006)!"
 
-          echo "==> [5/5] Verifying HTTPS WebUI on https://127.0.0.1:8006/ and published port..."
+          echo "==> [5/6] Verifying container restart persistence (pmxcfs quorum, AD realm/ACL, login ticket)..."
+          sudo podman restart pve-ci-smoke
+          wait_pve_ready "post-restart"
+          sudo podman exec pve-ci-smoke mountpoint -q /etc/pve
+          sudo podman exec pve-ci-smoke test -f /etc/pve/.version
+          sudo podman exec pve-ci-smoke pvesh get /access/domains/ad.bls-isp.test --output-format json
+          ACL_AFTER_RESTART="$(sudo podman exec pve-ci-smoke pvesh get /access/acl --output-format json)"
+          grep -qF "genera@ad.bls-isp.test" <<< "${ACL_AFTER_RESTART}"
+          TICKET_AFTER_RESTART="$(curl -skf -X POST https://127.0.0.1:18006/api2/json/access/ticket \
+            --data-urlencode 'username=root@pam' \
+            --data-urlencode "password=${SMOKE_ROOT_PW}")"
+          grep -qF 'PVE:root@pam:' <<< "${TICKET_AFTER_RESTART}"
+          sudo podman exec pve-ci-smoke pveum user delete genera@ad.bls-isp.test
+          sudo podman exec pve-ci-smoke pvesh delete /access/domains/ad.bls-isp.test
+
+          echo "==> [6/6] Verifying HTTPS WebUI on https://127.0.0.1:8006/ and published port..."
           HTML_IN="$(sudo podman exec pve-ci-smoke curl -skf https://127.0.0.1:8006/)"
           grep -qi "proxmox" <<< "${HTML_IN}"
           HTML_HOST="$(curl -skf https://127.0.0.1:18006/)"
           grep -qi "proxmox" <<< "${HTML_HOST}"
 
-          echo "==> Live-boot Proxmox VE smoke test PASSED 100%!"
+          echo "==> Live-boot Proxmox VE 9 smoke test (including restart persistence) PASSED 100%!"
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'

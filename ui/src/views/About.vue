@@ -41,6 +41,15 @@
 
             <div class="kv-list mg-bottom-lg">
               <div class="kv-row">
+                <span class="kv-label">{{ $t("about.upstream_version") }}</span>
+                <span class="kv-value">
+                  {{
+                    (app && app.upstream_name) ||
+                    "Proxmox VE 9 (Debian 13 Trixie)"
+                  }}
+                </span>
+              </div>
+              <div class="kv-row">
                 <span class="kv-label">{{ $t("about.container_source") }}</span>
                 <span class="kv-value mono">
                   {{ (app && app.source) || "ghcr.io/bls-isp/proxmox" }}

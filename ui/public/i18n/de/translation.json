@@ -309,13 +309,14 @@
   },
   "about": {
     "title": "Über",
+    "upstream_version": "Upstream-Hypervisor",
     "container_source": "Modul-Image-Quelle",
     "license": "Lizenz",
     "authors": "Autoren",
     "documentation": "Dokumentation",
     "bug_tracker": "Fehler-Tracker",
     "source_code": "Quellcode",
-    "architecture_summary_title": "NethServer 8 + Proxmox VE Integration",
-    "architecture_summary_description": "Betreibt echtes Proxmox VE 8 direkt auf /dev/kvm in einem privilegierten Systemd-Container mit deterministischer Overlay-IP, NS8-Traefik-WebSocket-Routing, Samba-AD-/LDAP-Synchronisation, sicherem 2-Stufen-VM-Netzwerk, optionalem Host-ZFS und 2-stufigem WireGuard-Multi-Node."
+    "architecture_summary_title": "NethServer 8 + Proxmox VE 9 Integration",
+    "architecture_summary_description": "Betreibt echtes Proxmox VE 9 (Debian 13 Trixie) direkt auf /dev/kvm in einem privilegierten Systemd-Container mit deterministischer Overlay-IP, NS8-Traefik-WebSocket-Routing, Samba-AD-/LDAP-Synchronisation, sicherem 2-Stufen-VM-Netzwerk, optionalem Host-ZFS und 2-stufigem WireGuard-Multi-Node."
   }
 }

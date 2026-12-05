@@ -524,17 +524,18 @@ def test_configure_module_sets_root_pam_password_without_cleartext_env(ns8_harne
 
 
 def test_update_module_20pull_images_cleans_stale_image_and_restarts_service(ns8_harness) -> None:
-    """v1.0.3: update-module.d/20pull_images must purge stale PROXMOX_VE_IMAGE from state/environment & restart."""
+    """v1.1.0: update-module.d/20pull_images must read agent.env's 1.1.0 image even when os.environ had 1.0.3."""
     ns8_harness.seed_env(
         MODULE_ID="proxmox1",
         NODE_ID="1",
         PVE_NODE_IP="10.254.239.1",
         PVE_HOSTNAME="pve-node1",
-        PROXMOX_VE_IMAGE="ghcr.io/bls-isp/proxmox-ve:1.0.1",
+        PROXMOX_VE_IMAGE="ghcr.io/bls-isp/proxmox-ve:1.0.3",
     )
-    # Simulate NS8 core writing the updated image tag into state/agent.env during update-module
+    # Simulate NS8 core writing the updated v1.1.0 image tag into state/agent.env during update-module
+    # while os.environ & state/environment still contain the old 1.0.3 tag!
     (ns8_harness.state_dir / "agent.env").write_text(
-        "PROXMOX_VE_IMAGE=ghcr.io/bls-isp/proxmox-ve:1.0.3\n",
+        "PROXMOX_VE_IMAGE=ghcr.io/bls-isp/proxmox-ve:1.1.0\n",
         encoding="utf-8",
     )
 
@@ -543,16 +544,19 @@ def test_update_module_20pull_images_cleans_stale_image_and_restarts_service(ns8
     assert res.exit_code == 0, f"20pull_images failed: {res.stderr}"
     ns8_harness.assert_env_dumped()
 
-    # 1. Stale pinned 1.0.1 image must be deleted from state/environment so agent.env's 1.0.3 wins
+    # 1. Stale pinned 1.0.3 image must be deleted from state/environment so agent.env's 1.1.0 wins
     env_after = ns8_harness.env_file.read_text(encoding="utf-8")
-    assert "proxmox-ve:1.0.1" not in env_after, (
-        f"Stale pinned PROXMOX_VE_IMAGE=1.0.1 still present in state/environment:\n{env_after}"
+    assert "proxmox-ve:1.0.3" not in env_after, (
+        f"Stale pinned PROXMOX_VE_IMAGE=1.0.3 still present in state/environment:\n{env_after}"
     )
 
-    # 2. podman pull must pull the updated 1.0.3 image from agent.env
+    # 2. podman pull must pull the updated 1.1.0 image from agent.env (never stale os.environ 1.0.3)
     podman_cmds = [" ".join(c) for c in ns8_harness.subprocess_calls if c and c[0] == "podman"]
-    assert any("pull" in cmd and "ghcr.io/bls-isp/proxmox-ve:1.0.3" in cmd for cmd in podman_cmds), (
-        f"Expected podman pull ghcr.io/bls-isp/proxmox-ve:1.0.3, got {podman_cmds}"
+    assert any("pull" in cmd and "ghcr.io/bls-isp/proxmox-ve:1.1.0" in cmd for cmd in podman_cmds), (
+        f"Expected podman pull ghcr.io/bls-isp/proxmox-ve:1.1.0 from agent.env, got {podman_cmds}"
+    )
+    assert not any("pull" in cmd and "proxmox-ve:1.0.3" in cmd for cmd in podman_cmds), (
+        f"20pull_images pulled stale 1.0.3 image from os.environ instead of agent.env: {podman_cmds}"
     )
 
     # 3. systemctl try-restart / restart must restart proxmox-ve.service onto the new image
