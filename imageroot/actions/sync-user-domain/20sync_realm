@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Synchronize or remove an NS8 Samba AD / OpenLDAP user domain in Proxmox VE /access/domains.
 
-Performs end-to-end Proxmox AD/LDAP login & ACL readiness (`v1.2.2`):
-1. Opens NS8 host firewall (`10.88.0.0/16` + inspected Podman subnet -> `tcp/<ldapproxy_port>`) and
-   IMMEDIATELY runs `pve_api.reload_container_network()` (`podman network reload <ctr>`) so `fwadm`'s
-   `firewall-cmd --reload` never breaks Podman's `-p 127.0.0.1:${TCP_PORT}:8006` port forwarding.
+Performs end-to-end Proxmox AD/LDAP login & ACL readiness (`v1.2.3`):
+1. Opens NS8 host firewall (`10.88.0.0/16` + inspected Podman subnet -> `tcp/<ldapproxy_port>`),
+   unconditionally verifies `firewall-cmd [--permanent] --zone=trusted --query-source=<cidr>` (even
+   when `LDAPPROXY_RICH_RULE` already matched from an earlier release), and runs
+   `pve_api.reload_container_network()` (`podman network reload <ctr>`) whenever firewall rules change.
 2. Uses Proxmox `PVE::Auth::LDAP` (`type="ldap"`, `user_attr="sAMAccountName"` for AD vs `"uid"` for
-   OpenLDAP, `base_dn`, `bind_dn`, `password`, `case-sensitive=0`) so Samba AD searches `(sAMAccountName=...)`
-   and binds with the user's exact Entry DN (immune to `userPrincipalName` mismatches), automatically
-   migrating any legacy `type="ad"` realm in `/access/domains`.
-3. Triggers `pvesh create /access/domains/<realm>/sync --scope both --enable-new 1` and grants `pve_role`
-   (default `Administrator`) on `/` (`propagate: True`) to provisioned users, AD group members, and synced groups.
+   OpenLDAP, `base_dn`, `bind_dn`, `password`, `case-sensitive=0`, `check-connection=1` when live TCP
+   probe succeeds) and persists `DEFAULT_REALM` across reloads so `default=1` is never stripped.
+3. Deduplicates case-variant duplicate users in `/etc/pve/user.cfg` (`Genera@realm` vs `genera@realm`)
+   before and after `/access/domains/<realm>/sync` so `PVE::AccessControl::lookup_username` never fails
+   with `ambiguous case insensitive match` (`401`).
 """
 
 from __future__ import annotations
@@ -46,6 +47,14 @@ def _read_stdin_json() -> dict[str, Any]:
         return {}
     parsed = json.loads(raw)
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _env_bool(*keys: str, default: bool = False) -> bool:
+    for key in keys:
+        val = os.environ.get(key)
+        if val is not None and val != "":
+            return val.strip().lower() in ("1", "true", "yes", "on")
+    return default
 
 
 def _sanitize_realm_id(domain: str) -> str:
@@ -116,8 +125,53 @@ def _build_ldapproxy_rich_rule(port: int, subnet: str = PODMAN_BRIDGE_SUBNET) ->
     return f'rule family="ipv4" source address="{subnet}" port port="{port}" protocol="tcp" accept'
 
 
+def _normalize_rule_text(rule: str) -> str:
+    return re.sub(r"\s+", " ", rule.replace('"', "").replace("'", "").strip())
+
+
 def _split_stored_rules(raw_rules: str) -> list[str]:
     return [r.strip() for r in (raw_rules or "").split(";") if r.strip()]
+
+
+def _ensure_trusted_podman_sources(subnets: list[str]) -> bool:
+    """Ensure every Podman bridge subnet is present in `firewalld` `trusted` zone (runtime + `--permanent`)."""
+    changed = False
+    for sub in subnets:
+        try:
+            cp_rt = subprocess.run(
+                ["firewall-cmd", "--zone=trusted", f"--query-source={sub}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            cp_pm = subprocess.run(
+                ["firewall-cmd", "--permanent", "--zone=trusted", f"--query-source={sub}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            rt_ok = cp_rt.returncode == 0 and (cp_rt.stdout or "").strip().lower() == "yes"
+            pm_ok = cp_pm.returncode == 0 and (cp_pm.stdout or "").strip().lower() == "yes"
+
+            if not rt_ok:
+                subprocess.run(
+                    ["firewall-cmd", "--zone=trusted", f"--add-source={sub}"],
+                    stdout=sys.stderr,
+                    stderr=sys.stderr,
+                    check=False,
+                )
+                changed = True
+            if not pm_ok:
+                subprocess.run(
+                    ["firewall-cmd", "--permanent", "--zone=trusted", f"--add-source={sub}"],
+                    stdout=sys.stderr,
+                    stderr=sys.stderr,
+                    check=False,
+                )
+                changed = True
+        except OSError:
+            pass
+    return changed
 
 
 def _remove_ldapproxy_firewall_rule(module_id: str, prev_rules_raw: str) -> None:
@@ -154,10 +208,14 @@ def _remove_ldapproxy_firewall_rule(module_id: str, prev_rules_raw: str) -> None
 def _apply_ldapproxy_firewall_rule(module_id: str, port: int, prev_rules_raw: str) -> str:
     subnets = _discover_podman_subnets(module_id)
     desired_rules = [_build_ldapproxy_rich_rule(port, sub) for sub in subnets]
+    desired_norm = {_normalize_rule_text(r) for r in desired_rules}
     prev_rules = _split_stored_rules(prev_rules_raw)
+    prev_norm = {_normalize_rule_text(r) for r in prev_rules}
 
-    stale_rules = [r for r in prev_rules if r not in desired_rules]
+    firewall_changed = False
+    stale_rules = [r for r in prev_rules if _normalize_rule_text(r) not in desired_norm]
     if stale_rules:
+        firewall_changed = True
         try:
             agent.remove_rich_rules(stale_rules)
         except Exception:
@@ -181,15 +239,16 @@ def _apply_ldapproxy_firewall_rule(module_id: str, port: int, prev_rules_raw: st
                     pass
 
     already_active = False
-    if set(prev_rules) == set(desired_rules):
+    if prev_norm == desired_norm:
         try:
-            active_on_node = set(agent.list_rich_rules())
-            if set(desired_rules).issubset(active_on_node):
+            active_norm = {_normalize_rule_text(r) for r in agent.list_rich_rules()}
+            if desired_norm.issubset(active_norm):
                 already_active = True
         except Exception:
             already_active = False
 
     if not already_active:
+        firewall_changed = True
         agent.add_rich_rules(desired_rules)
 
         try:
@@ -215,19 +274,17 @@ def _apply_ldapproxy_firewall_rule(module_id: str, port: int, prev_rules_raw: st
                         stderr=sys.stderr,
                         check=False,
                     )
-            if "trusted" in zones:
-                for sub in subnets:
-                    subprocess.run(
-                        ["firewall-cmd", "--zone=trusted", f"--add-source={sub}"],
-                        stdout=sys.stderr,
-                        stderr=sys.stderr,
-                        check=False,
-                    )
         except OSError:
             pass
 
-    # CRITICAL: Restore rootful Podman DNAT/FORWARD rules (`127.0.0.1:${TCP_PORT} -> :8006`) after firewall reload!
-    pve_api.reload_container_network(module_id)
+    # ALWAYS verify `firewalld` `trusted` zone contains `10.88.0.0/16` (+ inspected subnets) in runtime & permanent,
+    # even on upgraded nodes where `LDAPPROXY_RICH_RULE` already matched!
+    if _ensure_trusted_podman_sources(subnets):
+        firewall_changed = True
+
+    # CRITICAL: Restore rootful Podman DNAT/FORWARD rules (`127.0.0.1:${TCP_PORT} -> :8006`) after any firewall change!
+    if firewall_changed or not already_active:
+        pve_api.reload_container_network(module_id)
 
     return ";".join(desired_rules)
 
@@ -260,16 +317,49 @@ def _probe_tcp_from_container(ctr_name: str, host: str, port: int) -> bool:
         return False
 
 
+def _repair_bridge_interfaces_in_trusted_zone(module_id: str) -> None:
+    """Fallback repair if host `ldapproxy` port is blocked by interface-zone binding (`podman0`/`cni-podman0`)."""
+    for br_dev in ("podman0", "cni-podman0"):
+        try:
+            cp_link = subprocess.run(
+                ["ip", "-4", "-j", "addr", "show", br_dev],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if cp_link.returncode != 0 or not (cp_link.stdout or "").strip():
+                continue
+            subprocess.run(
+                ["firewall-cmd", "--zone=trusted", f"--change-interface={br_dev}"],
+                stdout=sys.stderr,
+                stderr=sys.stderr,
+                check=False,
+            )
+            subprocess.run(
+                ["firewall-cmd", "--permanent", "--zone=trusted", f"--change-interface={br_dev}"],
+                stdout=sys.stderr,
+                stderr=sys.stderr,
+                check=False,
+            )
+        except OSError:
+            pass
+    pve_api.reload_container_network(module_id)
+
+
 def _resolve_container_reachable_servers(
     raw_host: str,
     port: int,
     module_id: str,
     node_id: str,
-) -> tuple[str, str | None]:
+) -> tuple[str, str | None, bool]:
     """Resolve and TCP-verify `ldapproxy` host endpoints reachable from inside `${MODULE_ID}-pve`."""
+    ctr_name = pve_api.get_container_name(module_id)
+    ctr_running = pve_api.is_container_running(module_id)
+
     cleaned = raw_host.strip()
     if cleaned and cleaned.lower() not in ("127.0.0.1", "localhost", "::1"):
-        return cleaned, None
+        ext_ok = _probe_tcp_from_container(ctr_name, cleaned, port) if ctr_running else False
+        return cleaned, None, ext_ok
 
     candidates: list[str] = []
 
@@ -280,8 +370,6 @@ def _resolve_container_reachable_servers(
             tok = token.strip()
             if _is_valid_non_loopback_ip(tok) and tok not in candidates:
                 candidates.append(tok)
-
-    ctr_name = pve_api.get_container_name(module_id)
 
     for fmt in (
         "{{.NetworkSettings.Gateway}}",
@@ -325,15 +413,30 @@ def _resolve_container_reachable_servers(
         pass
 
     if not candidates:
-        return "host.containers.internal", None
+        return "host.containers.internal", None, False
 
-    # Prefer whichever candidate responds to live TCP connect from inside `${MODULE_ID}-pve`
-    reachable = [ip for ip in candidates if _probe_tcp_from_container(ctr_name, ip, port)]
+    reachable: list[str] = []
+    if ctr_running:
+        reachable = [ip for ip in candidates if _probe_tcp_from_container(ctr_name, ip, port)]
+        if not reachable:
+            print(
+                f"WARNING: TCP probe from {ctr_name} to ldapproxy candidates {candidates} on port {port} failed; "
+                "assigning podman0/cni-podman0 to firewalld trusted zone and reloading container network...",
+                file=sys.stderr,
+            )
+            _repair_bridge_interfaces_in_trusted_zone(module_id)
+            reachable = [ip for ip in candidates if _probe_tcp_from_container(ctr_name, ip, port)]
+            if not reachable:
+                print(
+                    f"ERROR: ldapproxy TCP port {port} remains unreachable from {ctr_name} across candidates "
+                    f"{candidates}; check host firewalld and ldapproxy listener.",
+                    file=sys.stderr,
+                )
+
     ordered = reachable + [ip for ip in candidates if ip not in reachable]
-
     server1 = ordered[0]
     server2 = ordered[1] if len(ordered) > 1 else None
-    return server1, server2
+    return server1, server2, bool(reachable)
 
 
 def _bind_and_load_ns8_domain(domain_name: str) -> dict[str, Any]:
@@ -386,6 +489,66 @@ def _discover_group_members_via_ldapclient(
     return members
 
 
+def _pick_canonical_user_entry(matches: list[dict[str, Any]]) -> str:
+    """Choose the single canonical `userid` when case-variant duplicates exist in `/etc/pve/user.cfg`."""
+    # 1. Prefer an entry populated by Proxmox LDAP sync (carries synced directory attributes)
+    for entry in matches:
+        if any(entry.get(attr) for attr in ("firstname", "lastname", "email")):
+            return str(entry["userid"])
+
+    # 2. Prefer mixed-case directory sAMAccountName (e.g. 'Genera@realm') over manual lowercase entry
+    for entry in matches:
+        uid_str = str(entry["userid"])
+        local_part = uid_str.split("@", 1)[0]
+        if local_part != local_part.lower():
+            return uid_str
+
+    # 3. Otherwise keep the first entry
+    return str(matches[0]["userid"])
+
+
+def _deduplicate_and_index_users(module_id: str, realm: str) -> dict[str, str]:
+    """Build case-insensitive `userid.lower() -> canonical_userid` map from `GET /access/users` and
+    delete any case-variant duplicates in `@<realm>` (`PVE/AccessControl.pm:1329` `scalar @matches > 1` fix).
+    """
+    existing_users_raw = pve_api.pvesh_get(
+        "/access/users",
+        module_id=module_id,
+        default=[],
+        raise_on_error=False,
+    )
+    existing_by_lower: dict[str, list[dict[str, Any]]] = {}
+    for entry in existing_users_raw if isinstance(existing_users_raw, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        uid = str(entry.get("userid") or "").strip()
+        if not uid:
+            continue
+        existing_by_lower.setdefault(uid.lower(), []).append(entry)
+
+    realm_suffix_lower = f"@{realm.lower()}"
+    canonical_by_lower: dict[str, str] = {}
+    for uid_lower, matches in existing_by_lower.items():
+        canonical_uid = _pick_canonical_user_entry(matches)
+        if len(matches) > 1 and uid_lower.endswith(realm_suffix_lower):
+            for entry in matches:
+                dup_uid = str(entry.get("userid") or "").strip()
+                if dup_uid and dup_uid != canonical_uid:
+                    print(
+                        f"INFO: Removing duplicate case-variant Proxmox user {dup_uid!r} "
+                        f"(keeping canonical {canonical_uid!r})",
+                        file=sys.stderr,
+                    )
+                    pve_api.pvesh_delete(
+                        f"/access/users/{dup_uid}",
+                        module_id=module_id,
+                        raise_on_error=False,
+                    )
+        canonical_by_lower[uid_lower] = canonical_uid
+
+    return canonical_by_lower
+
+
 def _sync_realm_users_and_grant_acls(
     module_id: str,
     realm: str,
@@ -394,68 +557,92 @@ def _sync_realm_users_and_grant_acls(
     admin_users: list[str],
     admin_groups: list[str],
 ) -> tuple[list[str], list[str]]:
-    """Sync realm users/groups into `/etc/pve/user.cfg` and grant `pve_role` on `/`."""
-    pve_api.pvesh_create(
-        f"/access/domains/{realm}/sync",
-        params={"scope": "both", "enable-new": True},
-        module_id=module_id,
-        raise_on_error=False,
-    )
+    """Sync realm users/groups into `/etc/pve/user.cfg`, deduplicate case collisions, and grant `pve_role` on `/`."""
+    # Clean up any pre-existing case-variant duplicates before `/sync`
+    _deduplicate_and_index_users(module_id, realm)
+
+    try:
+        pve_api.pvesh_create(
+            f"/access/domains/{realm}/sync",
+            params={"scope": "both", "enable-new": True},
+            module_id=module_id,
+            raise_on_error=True,
+        )
+    except pve_api.PveApiError as exc:
+        print(
+            f"WARNING: pvesh create /access/domains/{realm}/sync (scope=both) failed: {exc}; "
+            "retrying with scope=users...",
+            file=sys.stderr,
+        )
+        try:
+            pve_api.pvesh_create(
+                f"/access/domains/{realm}/sync",
+                params={"scope": "users", "enable-new": True},
+                module_id=module_id,
+                raise_on_error=True,
+            )
+        except pve_api.PveApiError as exc_users:
+            print(
+                f"ERROR: pvesh create /access/domains/{realm}/sync (scope=users) failed: {exc_users}",
+                file=sys.stderr,
+            )
+
+    # Re-index `/access/users` after `/sync` and purge any newly introduced case-variant duplicates
+    canonical_by_lower = _deduplicate_and_index_users(module_id, realm)
+
+    ldap_members = _discover_group_members_via_ldapclient(dom_cfg, admin_groups)
+    ldap_case_map = {
+        u.split("@", 1)[0].strip().lower(): u.split("@", 1)[0].strip()
+        for u in ldap_members
+        if u and u.split("@", 1)[0].strip()
+    }
 
     effective_users: list[str] = []
-    for raw_u in admin_users:
+    seen_users_lower: set[str] = set()
+    for raw_u in list(admin_users) + ldap_members:
         short_u = raw_u.split("@", 1)[0].strip()
-        if short_u and short_u not in effective_users:
-            effective_users.append(short_u)
-
-    for discovered_u in _discover_group_members_via_ldapclient(dom_cfg, admin_groups):
-        short_u = discovered_u.split("@", 1)[0].strip()
-        if short_u and short_u not in effective_users:
-            effective_users.append(short_u)
+        if not short_u:
+            continue
+        low_u = short_u.lower()
+        if low_u in seen_users_lower:
+            continue
+        seen_users_lower.add(low_u)
+        effective_users.append(ldap_case_map.get(low_u, short_u))
 
     synced_admins: list[str] = []
-    if effective_users:
-        existing_users_raw = pve_api.pvesh_get(
-            "/access/users",
-            module_id=module_id,
-            default=[],
-            raise_on_error=False,
-        )
-        existing_userids = {
-            str(u.get("userid", "")).lower()
-            for u in (existing_users_raw if isinstance(existing_users_raw, list) else [])
-            if isinstance(u, dict) and u.get("userid")
-        }
-
-        for uname in effective_users:
-            userid = f"{uname}@{realm}"
-            if userid.lower() in existing_userids:
-                pve_api.pvesh_set(
-                    f"/access/users/{userid}",
-                    params={"enable": True},
-                    module_id=module_id,
-                    raise_on_error=False,
-                )
-            else:
-                pve_api.pvesh_create(
-                    "/access/users",
-                    params={"userid": userid, "enable": True},
-                    module_id=module_id,
-                    raise_on_error=False,
-                )
-
+    for uname in effective_users:
+        requested_userid = f"{uname}@{realm}"
+        uid_lower = requested_userid.lower()
+        if uid_lower in canonical_by_lower:
+            canonical_userid = canonical_by_lower[uid_lower]
             pve_api.pvesh_set(
-                "/access/acl",
-                params={
-                    "path": "/",
-                    "users": userid,
-                    "roles": pve_role,
-                    "propagate": True,
-                },
+                f"/access/users/{canonical_userid}",
+                params={"enable": True},
                 module_id=module_id,
                 raise_on_error=False,
             )
-            synced_admins.append(userid)
+        else:
+            canonical_userid = requested_userid
+            pve_api.pvesh_create(
+                "/access/users",
+                params={"userid": canonical_userid, "enable": True},
+                module_id=module_id,
+                raise_on_error=False,
+            )
+            canonical_by_lower[uid_lower] = canonical_userid
+
+        pve_api.pvesh_set(
+            "/access/acl",
+            params={
+                "path": "/",
+                "users": canonical_userid,
+                "roles": pve_role,
+                "propagate": True,
+            },
+            module_id=module_id,
+            raise_on_error=False,
+        )
+        synced_admins.append(canonical_userid)
 
     synced_groups: list[str] = []
     if admin_groups:
@@ -502,7 +689,10 @@ def main() -> None:
 
     domain = str(data.get("domain") or os.environ.get("USER_DOMAIN") or "").strip()
     enable = bool(data.get("enable", False))
-    default_realm = bool(data.get("default_realm", False))
+    if "default_realm" in data:
+        default_realm = bool(data["default_realm"])
+    else:
+        default_realm = _env_bool("DEFAULT_REALM", default=True)
 
     if "admin_users" in data:
         admin_user_list = _normalize_principal_list(data["admin_users"])
@@ -566,6 +756,7 @@ def main() -> None:
 
         agent.set_env("USER_DOMAIN", "")
         agent.set_env("AD_SYNC_ENABLED", "False")
+        agent.set_env("DEFAULT_REALM", "True")
         agent.set_env("PVE_REALM", "")
         agent.set_env("LDAPPROXY_RICH_RULE", "")
         agent.dump_env()
@@ -604,14 +795,14 @@ def main() -> None:
     use_tls = False if is_local_ldapproxy else bool(dom_cfg.get("tls", False))
     port = int(dom_cfg.get("port") or (636 if use_tls else 389))
 
-    # Open NS8 host firewall + reload Podman container network BEFORE probing TCP or syncing Proxmox!
+    # Open NS8 host firewall + verify trusted zone + reload Podman container network BEFORE probing TCP or syncing!
     if is_local_ldapproxy:
         active_rich_rule = _apply_ldapproxy_firewall_rule(module_id, port, prev_rich_rule)
     else:
         _remove_ldapproxy_firewall_rule(module_id, prev_rich_rule)
         active_rich_rule = ""
 
-    server1, server2 = _resolve_container_reachable_servers(raw_host, port, module_id, node_id)
+    server1, server2, tcp_verified = _resolve_container_reachable_servers(raw_host, port, module_id, node_id)
 
     raw_base_dn = str(dom_cfg.get("base_dn") or dom_cfg.get("user_dn") or "").strip()
     if schema == "ad":
@@ -645,6 +836,8 @@ def main() -> None:
         params["bind_dn"] = bind_dn
     if bind_password:
         params["password"] = bind_password
+    if tcp_verified:
+        params["check-connection"] = True
 
     existing_entry = next(
         (item for item in existing_domains if isinstance(item, dict) and item.get("realm") == realm),
@@ -679,6 +872,7 @@ def main() -> None:
 
     agent.set_env("USER_DOMAIN", domain)
     agent.set_env("AD_SYNC_ENABLED", "True")
+    agent.set_env("DEFAULT_REALM", "True" if default_realm else "False")
     agent.set_env("PVE_REALM", realm)
     agent.set_env("PVE_REALM_TYPE", realm_type)
     agent.set_env("PVE_ROLE", pve_role)

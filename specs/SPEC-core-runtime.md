@@ -101,6 +101,7 @@ Provide a 1-click installable, privileged (`org.nethserver.rootfull="1"`) NethSe
     "root_password_configured": false,
     "user_domain": "ad.example.org",
     "ad_sync_enabled": true,
+    "default_realm": true,
     "admin_users": "genera",
     "admin_groups": "Domain Admins,admins,administrators",
     "admin_users_list": ["genera"],

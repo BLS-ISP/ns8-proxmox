@@ -128,6 +128,7 @@ def main() -> None:
 
     user_domain = (os.environ.get("USER_DOMAIN") or "").strip()
     ad_sync_enabled = _env_bool("AD_SYNC_ENABLED", default=False)
+    default_realm = _env_bool("DEFAULT_REALM", default=True)
     admin_users = (os.environ.get("ADMIN_USERS") or "").strip()
     admin_groups = (
         os.environ["ADMIN_GROUPS"].strip()
@@ -165,6 +166,7 @@ def main() -> None:
         "pve_running": pve_running,
         "user_domain": user_domain,
         "ad_sync_enabled": ad_sync_enabled,
+        "default_realm": default_realm,
         "admin_users": admin_users,
         "admin_groups": admin_groups,
         "admin_users_list": admin_users_list,

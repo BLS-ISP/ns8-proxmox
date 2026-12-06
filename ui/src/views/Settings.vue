@@ -243,6 +243,19 @@
               class="mg-bottom-md"
             />
 
+            <NsInlineNotification
+              v-if="isAdSyncEnabled"
+              kind="info"
+              :title="$t('settings.pve_login_tip_title')"
+              :description="
+                $t('settings.pve_login_tip_description', {
+                  realm: selectedDomain || 'ad.example.org',
+                })
+              "
+              :showCloseButton="false"
+              class="mg-bottom-md"
+            />
+
             <NsToggle
               v-if="isAdSyncEnabled"
               v-model="isDefaultRealm"
@@ -413,7 +426,7 @@ export default {
       isRootPasswordConfigured: false,
       isAdSyncEnabled: false,
       selectedDomain: "",
-      isDefaultRealm: false,
+      isDefaultRealm: true,
       selectedPveRole: "Administrator",
       selectedAdminUsers: [],
       selectedAdminGroups: [...DEFAULT_ADMIN_GROUPS],
@@ -666,6 +679,7 @@ export default {
       this.isEmergencyPortEnabled = Boolean(cfg.emergency_port_enabled);
       this.isRootPasswordConfigured = Boolean(cfg.root_password_configured);
       this.isAdSyncEnabled = Boolean(cfg.ad_sync_enabled);
+      this.isDefaultRealm = cfg.default_realm !== false;
       if (cfg.user_domain) {
         this.selectedDomain = cfg.user_domain;
       }

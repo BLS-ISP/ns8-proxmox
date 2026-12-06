@@ -117,6 +117,7 @@ EXPECTED_OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
             "pve_running": True,
             "user_domain": "ad.example.org",
             "ad_sync_enabled": True,
+            "default_realm": True,
             "admin_users": "genera",
             "admin_groups": "Domain Admins,admins,administrators",
             "admin_users_list": ["genera"],

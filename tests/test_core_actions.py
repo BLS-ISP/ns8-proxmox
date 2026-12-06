@@ -878,3 +878,137 @@ def test_multinode_wg0_port_binding_and_remote_traefik_instance_routing(ns8_harn
     by_inst = {item["instance"]: item for item in cfg["available_traefik_instances"]}
     assert by_inst["traefik1"]["node_id"] == 1 and by_inst["traefik1"]["is_local"] is False
     assert by_inst["traefik2"]["node_id"] == 2 and by_inst["traefik2"]["is_local"] is True
+
+
+def test_default_realm_persisted_in_env_and_returned_by_get_configuration(ns8_harness) -> None:
+    """v1.2.3: default_realm must default to True and persist across sync-user-domain + get-configuration."""
+    ns8_harness.seed_env(
+        MODULE_ID="proxmox1",
+        NODE_ID="1",
+        TCP_PORT="20001",
+        PVE_NODE_IP="10.254.239.1",
+        PVE_HOSTNAME="pve-node1",
+    )
+
+    # Fresh module defaults default_realm to True so reloading Settings.vue never strips default=1
+    cfg_initial = ns8_harness.run_action("get-configuration").json_output
+    assert cfg_initial["default_realm"] is True
+
+    # Explicit default_realm=False persists False
+    res_false = ns8_harness.run_action(
+        "sync-user-domain",
+        input_data={"domain": "ad.example.org", "enable": True, "default_realm": False, "admin_users": ["genera"]},
+    )
+    assert res_false.exit_code == 0, f"sync-user-domain (default_realm=False) failed: {res_false.stderr}"
+    ns8_harness.assert_env_dumped()
+    assert ns8_harness.run_action("get-configuration").json_output["default_realm"] is False
+
+    # Re-enabling default_realm=True persists True and sets default=1 on the Proxmox realm
+    res_true = ns8_harness.run_action(
+        "sync-user-domain",
+        input_data={"domain": "ad.example.org", "enable": True, "default_realm": True, "admin_users": ["genera"]},
+    )
+    assert res_true.exit_code == 0
+    ns8_harness.assert_env_dumped()
+    assert ns8_harness.run_action("get-configuration").json_output["default_realm"] is True
+    dom = next(d for d in ns8_harness.pve_domains if d.get("realm") == "ad.example.org")
+    assert str(dom.get("default")) in ("1", "True", "true")
+
+
+def test_sync_user_domain_deduplicates_case_variant_users_preventing_401_collision(ns8_harness) -> None:
+    """v1.2.3: 20sync_realm must deduplicate Genera@... vs genera@... collisions so case-sensitive=0 login succeeds."""
+    import pve_api
+
+    ns8_harness.seed_env(
+        MODULE_ID="proxmox1",
+        NODE_ID="1",
+        TCP_PORT="20001",
+        PVE_NODE_IP="10.254.239.1",
+        PVE_HOSTNAME="pve-node1",
+    )
+    # 1. Verify PVE 9.3's exact 401 failure when duplicate case-variants exist on a case-sensitive=0 realm
+    ns8_harness.pve_domains.append(
+        {
+            "realm": "ad.example.org",
+            "type": "ldap",
+            "base_dn": "DC=ad,DC=example,DC=org",
+            "user_attr": "sAMAccountName",
+            "case-sensitive": "0",
+        }
+    )
+    ns8_harness.pve_users.extend(
+        [
+            {"userid": "Genera@ad.example.org", "enable": 1},
+            {"userid": "genera@ad.example.org", "enable": 1},
+        ]
+    )
+    with pytest.raises(pve_api.PveApiError, match="ambiguous case insensitive match"):
+        pve_api.pvesh_create(
+            "/access/ticket",
+            params={"username": "genera", "realm": "ad.example.org", "password": "secret"},
+        )
+
+    # 2. Simulate AD returning mixed-case 'Genera' on /sync while admin_users passes lowercase 'genera'
+    ns8_harness.simulated_ldap_synced_users = ["Genera"]
+    res = ns8_harness.run_action(
+        "sync-user-domain",
+        input_data={
+            "domain": "ad.example.org",
+            "enable": True,
+            "default_realm": True,
+            "admin_users": ["genera"],
+            "admin_groups": [],
+        },
+    )
+    assert res.exit_code == 0, f"sync-user-domain case-dedup failed: {res.stderr}"
+
+    # Must have cleaned up duplicate so strictly 1 case-insensitive entry remains in /access/users!
+    matching_users = [
+        u["userid"] for u in ns8_harness.pve_users if str(u.get("userid", "")).lower() == "genera@ad.example.org"
+    ]
+    assert len(matching_users) == 1, f"Expected strictly 1 canonical user entry after dedup, got {matching_users}"
+    canonical_uid = matching_users[0]
+
+    # Both lowercase 'genera' and mixed-case 'Genera' ticket logins MUST now succeed 200 OK!
+    for login_name in ("genera", "Genera"):
+        ticket_resp = pve_api.pvesh_create(
+            "/access/ticket",
+            params={"username": login_name, "realm": "ad.example.org", "password": "secret"},
+        )
+        assert ticket_resp["username"] == canonical_uid
+        assert ticket_resp["ticket"].startswith(f"PVE:{canonical_uid}:")
+
+
+def test_upgrade_repairs_missing_firewalld_trusted_source_even_when_rich_rule_matches(ns8_harness) -> None:
+    """v1.2.3: _apply_ldapproxy_firewall_rule must repair missing --zone=trusted 10.88.0.0/16 on upgraded nodes."""
+    existing_rule = "rule family=ipv4 source address=10.88.0.0/16 port port=20100 protocol=tcp accept"
+    ns8_harness.seed_env(
+        MODULE_ID="proxmox1",
+        NODE_ID="1",
+        TCP_PORT="20001",
+        PVE_NODE_IP="10.254.239.1",
+        PVE_HOSTNAME="pve-node1",
+        LDAPPROXY_RICH_RULE=existing_rule,
+    )
+    ns8_harness.rich_rules.append(existing_rule)
+    # Simulate upgraded v1.2.1 node where rich_rule already existed in public zone,
+    # BUT trusted_sources is still missing 10.88.0.0/16!
+    ns8_harness.trusted_sources.clear()
+    ns8_harness.podman_network_reloads.clear()
+
+    res = ns8_harness.run_action(
+        "sync-user-domain",
+        input_data={"domain": "ad.example.org", "enable": True, "default_realm": True, "admin_users": ["genera"]},
+    )
+    assert res.exit_code == 0, f"sync-user-domain trusted-zone repair failed: {res.stderr}"
+    assert "10.88.0.0/16" in ns8_harness.trusted_sources, (
+        f"Expected 10.88.0.0/16 added to firewalld trusted zone even when LDAPPROXY_RICH_RULE matched, "
+        f"firewall_calls={ns8_harness.firewall_calls}"
+    )
+    fw_joined = [" ".join(c) for c in ns8_harness.firewall_calls]
+    assert any("--permanent" in c and "--zone=trusted" in c and "10.88.0.0/16" in c for c in fw_joined), (
+        f"Expected --permanent --zone=trusted --add-source=10.88.0.0/16 in firewall_calls: {fw_joined}"
+    )
+    assert ns8_harness.podman_network_reloads, (
+        "Expected podman network reload after repairing missing firewalld trusted source!"
+    )

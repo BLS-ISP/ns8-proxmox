@@ -497,8 +497,8 @@ def test_pve_container_runtime_units_and_scripts() -> None:
     assert "podman restart" in ci_wf, (
         ".github/workflows/build-images.yml must test container restart persistence (podman restart)"
     )
-    assert "podman network reload" in ci_wf and "sAMAccountName" in ci_wf, (
-        ".github/workflows/build-images.yml must smoke-test podman network reload and real LDAP sAMAccountName ticket login"
+    assert "podman network reload" in ci_wf and "sAMAccountName" in ci_wf and "Genera" in ci_wf, (
+        ".github/workflows/build-images.yml must smoke-test podman network reload and mixed-case Genera/genera LDAP ticket login"
     )
 
 

@@ -105,6 +105,10 @@
       "type": "boolean",
       "title": "NS8 AD/LDAP realm synchronization active"
     },
+    "default_realm": {
+      "type": "boolean",
+      "title": "Set synchronized NS8 domain as default Proxmox login realm"
+    },
     "admin_users": {
       "type": "string",
       "title": "Comma-separated AD/LDAP admin users"

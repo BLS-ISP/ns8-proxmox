@@ -157,6 +157,8 @@
     "no_user_domains_description": "Create a Samba Active Directory or OpenLDAP user domain in NethServer 8 Domains & Users first to enable centralized Proxmox logins.",
     "default_realm_label": "Set as default login realm on Proxmox VE login screen",
     "default_realm_tooltip": "Pre-selects this NS8 domain on the Proxmox WebUI login dialog; root@pam remains selectable at any time.",
+    "pve_login_tip_title": "Proxmox VE Login Tip",
+    "pve_login_tip_description": "Login tip: In Proxmox VE, enter only the short username (e.g. genera, without @domain) and ensure the realm {realm} is selected.",
     "reload_directory": "Reload directory",
     "pve_role_label": "Proxmox VE Access Role",
     "pve_role_placeholder": "Select Proxmox ACL role",

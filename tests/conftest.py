@@ -564,6 +564,7 @@ class NS8MockHarness:
         self.simulated_ldap_synced_users: list[str] = []
         self.chpasswd_inputs: list[str] = []
         self.rich_rules: list[str] = []
+        self.trusted_sources: set[str] = set()
         self.pvesh_calls: list[tuple[str, str, list[str]]] = []
         self.pvesh_custom: dict[tuple[str, str], Any] = {}
         self.pvecm_calls: list[list[str]] = []
@@ -1873,6 +1874,45 @@ class NS8MockHarness:
                             self.pve_acls.append({"path": acl_path, "ugid": ugid, "type": "group", "roleid": r, "propagate": 1})
                 return 0, json.dumps({}), ""
 
+        if path == "/access/ticket" and verb == "create":
+            raw_username = opts.get("username", "")
+            realm_opt = opts.get("realm", "")
+            full_uid = f"{raw_username}@{realm_opt}" if realm_opt else raw_username
+            realm_key = full_uid.split("@", 1)[1] if "@" in full_uid else "pam"
+            dom_cfg = next((d for d in self.pve_domains if d.get("realm") == realm_key), {})
+            case_sensitive = str(dom_cfg.get("case-sensitive", "1")).lower() not in ("0", "false")
+            if not case_sensitive:
+                matches = [
+                    str(u.get("userid"))
+                    for u in self.pve_users
+                    if str(u.get("userid", "")).lower() == full_uid.lower()
+                ]
+                if len(matches) > 1:
+                    return (
+                        2,
+                        "",
+                        f"401 authentication failure: ambiguous case insensitive match of username '{full_uid}', cannot safely grant access!\n",
+                    )
+            else:
+                matches = [str(u.get("userid")) for u in self.pve_users if u.get("userid") == full_uid]
+            if not matches:
+                return 2, "", f"401 authentication failure: no such user ('{full_uid}')\n"
+            canonical_uid = matches[0]
+            user_obj = next(u for u in self.pve_users if u.get("userid") == canonical_uid)
+            if str(user_obj.get("enable", 1)) in ("0", "false", "False"):
+                return 2, "", f"401 authentication failure: user '{canonical_uid}' is disabled\n"
+            return (
+                0,
+                json.dumps(
+                    {
+                        "username": canonical_uid,
+                        "ticket": f"PVE:{canonical_uid}:6B149180::mock",
+                        "CSRFPreventionToken": "6B149180:mockcsrf",
+                    }
+                ),
+                "",
+            )
+
         if path == "/storage" or path.startswith("/storage/"):
             st_name = path.split("/storage/", 1)[1] if path.startswith("/storage/") else opts.get("storage", "")
             if verb == "get":
@@ -2295,7 +2335,21 @@ class NS8MockHarness:
     def _handle_firewall_cmd(self, cmd: list[str]) -> tuple[int, str, str]:
         self.firewall_calls.append(list(cmd))
         for idx, tok in enumerate(cmd):
-            if tok.startswith("--add-rich-rule="):
+            if tok.startswith("--query-source="):
+                src = tok.split("=", 1)[1]
+                return (0, "yes\n", "") if src in self.trusted_sources else (1, "no\n", "")
+            if tok == "--query-source" and idx + 1 < len(cmd):
+                src = cmd[idx + 1]
+                return (0, "yes\n", "") if src in self.trusted_sources else (1, "no\n", "")
+            if tok.startswith("--add-source="):
+                self.trusted_sources.add(tok.split("=", 1)[1])
+            elif tok == "--add-source" and idx + 1 < len(cmd):
+                self.trusted_sources.add(cmd[idx + 1])
+            elif tok.startswith("--remove-source="):
+                self.trusted_sources.discard(tok.split("=", 1)[1])
+            elif tok == "--remove-source" and idx + 1 < len(cmd):
+                self.trusted_sources.discard(cmd[idx + 1])
+            elif tok.startswith("--add-rich-rule="):
                 rule = tok.split("=", 1)[1]
                 if rule not in self.rich_rules:
                     self.rich_rules.append(rule)

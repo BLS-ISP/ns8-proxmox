@@ -157,6 +157,8 @@
     "no_user_domains_description": "Richten Sie zuerst unter 'Domänen und Benutzer' in NethServer 8 ein Samba Active Directory oder OpenLDAP ein, um zentrale Proxmox-Logins zu nutzen.",
     "default_realm_label": "Als Standard-Anmelde-Realm im Proxmox-Login-Dialog vorauswählen",
     "default_realm_tooltip": "Wählt diese NS8-Domäne beim Öffnen des Proxmox-WebUI voraus; root@pam bleibt jederzeit auswählbar.",
+    "pve_login_tip_title": "Anmelde-Hinweis für Proxmox VE",
+    "pve_login_tip_description": "Anmelde-Tipp: Geben Sie in Proxmox VE nur den kurzen Benutzernamen ein (z. B. genera, ohne @Domain) und stellen Sie sicher, dass der Realm {realm} ausgewählt ist.",
     "reload_directory": "Verzeichnis aktualisieren",
     "pve_role_label": "Proxmox-VE-Zugriffsrolle",
     "pve_role_placeholder": "Proxmox-ACL-Rolle auswählen",

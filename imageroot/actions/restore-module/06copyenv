@@ -30,6 +30,7 @@ PORTABLE_ENV_KEYS = (
     "ROOT_PASSWORD_SET",
     "USER_DOMAIN",
     "AD_SYNC_ENABLED",
+    "DEFAULT_REALM",
     "PVE_REALM",
     "PVE_REALM_TYPE",
     "PVE_ROLE",
@@ -79,6 +80,8 @@ def main() -> None:
     for key in PORTABLE_ENV_KEYS:
         if key in prev_env:
             agent.set_env(key, prev_env[key])
+    if "DEFAULT_REALM" not in prev_env:
+        agent.set_env("DEFAULT_REALM", "True")
 
     module_id = os.environ.get("MODULE_ID", "proxmox1").strip() or "proxmox1"
     node_id = _parse_node_id(os.environ.get("NODE_ID", "1"))

@@ -101,7 +101,7 @@ jobs:
           chmod +x build-images.sh
           ./build-images.sh
 
-      - name: Live-boot Proxmox VE 9 container smoke test (pmxcfs, PVE 9.x, live LDAP/AD ticket, podman network reload, restart)
+      - name: Live-boot Proxmox VE 9 container smoke test (pmxcfs, PVE 9.x, mixed-case AD/LDAP ticket, default realm, podman network reload, restart)
         env:
           PVE_IMAGE: ${{ steps.build.outputs.pve_image }}
         run: |
@@ -154,7 +154,7 @@ jobs:
           trap cleanup EXIT
           trap dump_diagnostics ERR
 
-          echo "==> Starting lightweight BER LDAPv3 mock Samba AD server on 0.0.0.0:23890..."
+          echo "==> Starting lightweight BER LDAPv3 mock Samba AD server on 0.0.0.0:23890 (mixed-case sAMAccountName: Genera)..."
           cat > /tmp/ns8-mock-ldap.py <<'PYEOF'
           import socketserver
 
@@ -243,7 +243,7 @@ jobs:
                           lb = obody.lower()
                           if b"samaccountname" in lb and (b"genera" in lb or b"objectclass" in lb):
                               at = b"".join([
-                                  attr("sAMAccountName", ["genera"]),
+                                  attr("sAMAccountName", ["Genera"]),
                                   attr("userPrincipalName", ["genera@bls-isp.test"]),
                                   attr("mail", ["genera@bls-isp.test"]),
                                   attr("givenName", ["Genera"]),
@@ -296,7 +296,7 @@ jobs:
           echo "Detected PVE version payload: ${VER_JSON}"
           sudo podman exec pve-ci-smoke pvesh get /version --output-format json | jq -e '.version | startswith("9.")'
 
-          echo "==> [3/7] Configuring Samba AD realm via PVE::Auth::LDAP (sAMAccountName search-then-bind) -> ${PODMAN_GW}:23890..."
+          echo "==> [3/7] Configuring default Samba AD realm (default=1, mixed-case sAMAccountName: Genera vs lowercase 'genera' admin input)..."
           sudo podman exec pve-ci-smoke pvesh create /access/domains \
             --realm ad.bls-isp.test \
             --type ldap \
@@ -307,17 +307,35 @@ jobs:
             --user_attr sAMAccountName \
             --bind_dn "CN=ldapservice,CN=Users,DC=ad,DC=bls-isp,DC=test" \
             --password "SvcBindPass99!" \
+            --default 1 \
             --case-sensitive 0 \
             --sync-defaults-options "scope=both,enable-new=1" \
             --check-connection 1
+
+          DOMAINS_HTTP="$(curl -skf https://127.0.0.1:18006/api2/json/access/domains)"
+          echo "Public /access/domains payload: ${DOMAINS_HTTP}"
+          jq -e '.data[] | select(.realm == "ad.bls-isp.test" and .default == 1)' <<< "${DOMAINS_HTTP}" >/dev/null
+
           sudo podman exec pve-ci-smoke pvesh create /access/domains/ad.bls-isp.test/sync \
             --scope users \
             --enable-new 1
-          sudo podman exec pve-ci-smoke pveum acl modify / -user genera@ad.bls-isp.test -role Administrator
-          USER_JSON="$(sudo podman exec pve-ci-smoke pvesh get /access/users/genera@ad.bls-isp.test --output-format json)"
-          echo "${USER_JSON}"
+
+          # Admin provisioning receives lowercase "genera" while LDAP sync created mixed-case "Genera@ad.bls-isp.test":
+          # Resolve canonical case-insensitive entry so /access/users has strictly ONE entry (no ambiguous match 401!)
+          ADMIN_INPUT_LOWER="genera@ad.bls-isp.test"
+          CANONICAL_USERID="$(sudo podman exec pve-ci-smoke pvesh get /access/users --output-format json | \
+            jq -r --arg target "${ADMIN_INPUT_LOWER}" '[.[] | .userid | select(ascii_downcase == $target)][0] // $target')"
+          echo "Resolved canonical userid for lowercase admin input '${ADMIN_INPUT_LOWER}': ${CANONICAL_USERID}"
+          [[ "${CANONICAL_USERID}" == "Genera@ad.bls-isp.test" ]]
+          sudo podman exec pve-ci-smoke pveum acl modify / -user "${CANONICAL_USERID}" -role Administrator
+
+          USERS_JSON="$(sudo podman exec pve-ci-smoke pvesh get /access/users --output-format json)"
+          MATCH_COUNT="$(jq --arg target "${ADMIN_INPUT_LOWER}" '[.[] | select((.userid | ascii_downcase) == $target)] | length' <<< "${USERS_JSON}")"
+          echo "Case-insensitive /access/users entry count for ${ADMIN_INPUT_LOWER}: ${MATCH_COUNT}"
+          [[ "${MATCH_COUNT}" == "1" ]]
+
           ACL_JSON="$(sudo podman exec pve-ci-smoke pvesh get /access/acl --output-format json)"
-          grep -qF "genera@ad.bls-isp.test" <<< "${ACL_JSON}"
+          grep -qiF "genera@ad.bls-isp.test" <<< "${ACL_JSON}"
 
           echo "==> [4/7] Simulating firewall reload + sudo podman network reload pve-ci-smoke..."
           if command -v firewall-cmd >/dev/null 2>&1 && sudo systemctl is-active --quiet firewalld; then
@@ -328,34 +346,43 @@ jobs:
           sudo iptables -C INPUT -p tcp --dport 23890 -j ACCEPT 2>/dev/null || \
             sudo iptables -I INPUT -p tcp --dport 23890 -j ACCEPT 2>/dev/null || true
 
-          echo "==> [5/7] Verifying LIVE end-to-end AD/LDAP login ticket (genera@ad.bls-isp.test) over HTTPS :18006..."
+          echo "==> [5/7] Verifying LIVE AD/LDAP login tickets for BOTH lowercase 'genera' and mixed-case 'Genera'..."
           BAD_CODE="$(curl -sk -o /dev/null -w '%{http_code}' -X POST \
             -d 'username=genera&realm=ad.bls-isp.test&password=WrongPassword!' \
             https://127.0.0.1:18006/api2/json/access/ticket)"
           echo "Wrong-password AD login HTTP status: ${BAD_CODE}"
           [[ "${BAD_CODE}" == "401" ]]
 
-          AD_TICKET_HTTP="$(curl -skf \
+          AD_TICKET_LOWER="$(curl -skf \
             -d 'username=genera&realm=ad.bls-isp.test&password=SecretAdPass123!' \
             https://127.0.0.1:18006/api2/json/access/ticket)"
-          jq -e '.data.ticket | startswith("PVE:genera@ad.bls-isp.test:")' <<< "${AD_TICKET_HTTP}" >/dev/null
-          jq -e '.data.CSRFPreventionToken | length > 5' <<< "${AD_TICKET_HTTP}" >/dev/null
-          echo "==> LIVE AD/LDAP login ticket issued: $(jq -c '{username: .data.username, ticket_prefix: (.data.ticket | split(":")[0:3] | join(":")), has_csrf: true}' <<< "${AD_TICKET_HTTP}")"
+          jq -e '(.data.ticket | ascii_downcase) | startswith("pve:genera@ad.bls-isp.test:")' <<< "${AD_TICKET_LOWER}" >/dev/null
+          jq -e '.data.CSRFPreventionToken | length > 5' <<< "${AD_TICKET_LOWER}" >/dev/null
+          echo "==> Lowercase 'genera' login ticket OK: $(jq -c '{username: .data.username, ticket_prefix: (.data.ticket | split(":")[0:3] | join(":")), has_csrf: true}' <<< "${AD_TICKET_LOWER}")"
+
+          AD_TICKET_MIXED="$(curl -skf \
+            -d 'username=Genera&realm=ad.bls-isp.test&password=SecretAdPass123!' \
+            https://127.0.0.1:18006/api2/json/access/ticket)"
+          jq -e '(.data.ticket | ascii_downcase) | startswith("pve:genera@ad.bls-isp.test:")' <<< "${AD_TICKET_MIXED}" >/dev/null
+          jq -e '.data.CSRFPreventionToken | length > 5' <<< "${AD_TICKET_MIXED}" >/dev/null
+          echo "==> Mixed-case 'Genera' login ticket OK: $(jq -c '{username: .data.username, ticket_prefix: (.data.ticket | split(":")[0:3] | join(":")), has_csrf: true}' <<< "${AD_TICKET_MIXED}")"
 
           echo "==> [6/7] Verifying root@pam chpasswd + container restart persistence..."
           SMOKE_ROOT_PW="CiSmoke-$(openssl rand -hex 10)"
           printf 'root:%s\n' "${SMOKE_ROOT_PW}" | sudo podman exec -i pve-ci-smoke chpasswd
           sudo podman restart pve-ci-smoke
           wait_pve_ready "post-restart"
+          DOMAINS_AFTER_RESTART="$(curl -skf https://127.0.0.1:18006/api2/json/access/domains)"
+          jq -e '.data[] | select(.realm == "ad.bls-isp.test" and .default == 1)' <<< "${DOMAINS_AFTER_RESTART}" >/dev/null
           AD_TICKET_AFTER_RESTART="$(curl -skf \
             -d 'username=genera&realm=ad.bls-isp.test&password=SecretAdPass123!' \
             https://127.0.0.1:18006/api2/json/access/ticket)"
-          grep -qF 'PVE:genera@ad.bls-isp.test:' <<< "${AD_TICKET_AFTER_RESTART}"
+          jq -e '(.data.ticket | ascii_downcase) | startswith("pve:genera@ad.bls-isp.test:")' <<< "${AD_TICKET_AFTER_RESTART}" >/dev/null
           TICKET_AFTER_RESTART="$(curl -skf -X POST https://127.0.0.1:18006/api2/json/access/ticket \
             --data-urlencode 'username=root@pam' \
             --data-urlencode "password=${SMOKE_ROOT_PW}")"
           grep -qF 'PVE:root@pam:' <<< "${TICKET_AFTER_RESTART}"
-          sudo podman exec pve-ci-smoke pveum user delete genera@ad.bls-isp.test
+          sudo podman exec pve-ci-smoke pveum user delete "${CANONICAL_USERID}"
           sudo podman exec pve-ci-smoke pvesh delete /access/domains/ad.bls-isp.test
 
           echo "==> [7/7] Verifying HTTPS WebUI on https://127.0.0.1:8006/ and published port..."
@@ -364,7 +391,7 @@ jobs:
           HTML_HOST="$(curl -skf https://127.0.0.1:18006/)"
           grep -qi "proxmox" <<< "${HTML_HOST}"
 
-          echo "==> Live-boot Proxmox VE 9 + Samba AD/LDAP ticket + podman network reload smoke test PASSED 100%!"
+          echo "==> Live-boot Proxmox VE 9 + mixed-case Samba AD/LDAP ticket + default=1 + podman network reload smoke test PASSED 100%!"
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'

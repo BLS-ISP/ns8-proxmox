@@ -68,6 +68,7 @@ Jeder NS8-Node erhält automatisch die feste Overlay-IP `10.254.239.<NODE_ID>` u
 Unter **Einstellungen** lässt sich eine vorhandene NS8-Benutzerdomäne per 1-Klick als Authentifizierungs-Realm in Proxmox einbinden (`sync-user-domain`):
 - **Live-Benutzer- & Gruppensuche (`list-domain-principals`):** Durchsucht NS8 Samba AD / OpenLDAP in Echtzeit nach Benutzernamen, Anzeigenamen, E-Mail-Adressen und Gruppenbeschreibungen mit komfortabler Multi-Select-Chip-Auswahl.
 - **Proxmox-Rollenwahl (`pve_role`) & UPN-unabhängiges Search-then-Bind:** Nutzt DN-Auflösung über `sAMAccountName`/`uid`, weist ausgewählten Benutzern und Gruppen (inkl. automatischer Auflösung von AD-Gruppen wie `"Domain Admins"`) wahlweise `Administrator` (Standard), `PVEAdmin`, `PVEVMAdmin`, `PVEVMUser` oder `PVEAuditor` auf `/` zu und lädt Podman-Portregeln nach Firewall-Änderungen unterbrechungsfrei nach (`podman network reload`).
+- **Anmelde-Hinweis im Proxmox-WebUI:** Geben Sie im Proxmox-Anmeldefenster nur den kurzen Benutzernamen ohne `@domain` ein (z. B. `genera` statt `genera@ad.firma.lan`) und achten Sie darauf, dass Ihr AD/LDAP-Realm als Standard-Realm ausgewählt ist.
 - Optional kann zusätzlich ein Notfall-Passwort für den lokalen `root@pam`-Zugang gesetzt werden.
 
 #### C. Zweistufiges VM-Netzwerk mit 60-Sekunden-Auto-Rollback
@@ -107,7 +108,7 @@ Install from the NS8 Software Center or run on the NS8 leader node:
 add-module ghcr.io/bls-isp/proxmox:latest 1
 ```
 
-Then open **Proxmox VE -> Settings** in NS8 Cockpit to assign a Traefik **FQDN** (HTTPS + WebSockets for noVNC/xterm.js work out of the box), optionally set an emergency `root@pam` password, and bind your NS8 Samba AD / OpenLDAP domain using the **live AD/LDAP user & group search pickers** (`list-domain-principals`) and Proxmox role selector (`Administrator`, `PVEAdmin`, `PVEVMAdmin`, `PVEVMUser`, `PVEAuditor`).
+Then open **Proxmox VE -> Settings** in NS8 Cockpit to assign a Traefik **FQDN** (HTTPS + WebSockets for noVNC/xterm.js work out of the box), optionally set an emergency `root@pam` password, and bind your NS8 Samba AD / OpenLDAP domain using the **live AD/LDAP user & group search pickers** (`list-domain-principals`) and Proxmox role selector (`Administrator`, `PVEAdmin`, `PVEVMAdmin`, `PVEVMUser`, `PVEAuditor`). When logging into the Proxmox VE WebUI, enter only the short username (e.g. `genera`, without `@domain`) with the AD/LDAP realm selected.
 
 ### 3. Key Architectural Safeguards
 
